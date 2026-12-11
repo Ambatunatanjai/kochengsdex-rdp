@@ -1,0 +1,7 @@
+# Local workspace
+_extract/
+node_modules/
+
+# Build and delivery artifacts
+*.zip
+dist/
