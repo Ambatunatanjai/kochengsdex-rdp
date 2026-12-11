@@ -1,0 +1,207 @@
+#Requires -Version 5.1
+# Static validation for the Kochengsdex RDP project.
+# Run with: powershell -NoProfile -ExecutionPolicy Bypass -File tests/validate.ps1
+
+$ErrorActionPreference = "Stop"
+$root = Split-Path -Parent $PSScriptRoot
+$failures = New-Object System.Collections.Generic.List[string]
+
+function Pass($message) {
+  Write-Host "[PASS] $message" -ForegroundColor Green
+}
+
+function Fail($message) {
+  Write-Host "[FAIL] $message" -ForegroundColor Red
+  $failures.Add($message)
+}
+
+function Assert-True($condition, $message) {
+  if ($condition) { Pass $message } else { Fail $message }
+}
+
+$setupPath = Join-Path $root "scripts\setup.ps1"
+$workflowPath = Join-Path $root ".github\workflows\kochengsdex-rdp.yml"
+$wallpaperPath = Join-Path $root "assets\kochengsdex-wallpaper.jpg"
+$connectionPath = Join-Path $root "connection.json"
+
+# ---------------------------------------------------------------------------
+# Script syntax
+# ---------------------------------------------------------------------------
+if (-not (Test-Path $setupPath)) {
+  Fail "scripts/setup.ps1 is missing"
+  $setupText = ""
+} else {
+  $tokens = $null
+  $parseErrors = $null
+  [void][System.Management.Automation.Language.Parser]::ParseFile($setupPath, [ref]$tokens, [ref]$parseErrors)
+  Assert-True ($parseErrors.Count -eq 0) "scripts/setup.ps1 parses without syntax errors"
+  if ($parseErrors.Count -gt 0) {
+    $parseErrors | ForEach-Object { Write-Host "       $($_.Message) at line $($_.Extent.StartLineNumber)" }
+  }
+  $setupText = Get-Content -Raw $setupPath
+
+  foreach ($required in @(
+    "fDenyTSConnections",
+    "UserAuthentication",
+    "Enable-NetFirewallRule",
+    "TermService",
+    "PersonalizationCSP",
+    "DesktopImageStatus",
+    "SystemParametersInfo",
+    "Register-ScheduledTask",
+    "Get-NetTCPConnection",
+    "Get-LocalUser",
+    "RandomNumberGenerator",
+    "GITHUB_STEP_SUMMARY",
+    "connection.json",
+    "ConvertTo-Json"
+  )) {
+    Assert-True ($setupText.Contains($required)) "setup.ps1 keeps the '$required' step"
+  }
+
+  $rdpCheckIndex = $setupText.IndexOf("Get-NetTCPConnection")
+  $publishIndex = $setupText.IndexOf('$connection = @{')
+  $logIndex = $setupText.IndexOf("KOCHENGSDEX RDP - CONNECTION READY")
+  Assert-True ($rdpCheckIndex -ge 0 -and $publishIndex -gt $rdpCheckIndex) "connection payload is written only after the RDP readiness check"
+  Assert-True ($rdpCheckIndex -ge 0 -and $logIndex -gt $rdpCheckIndex) "connection log is printed only after the RDP readiness check"
+
+  $disabledBlock = [regex]::Match($setupText, '(?s)\$servicesToDisable\s*=\s*@\((.*?)\)').Groups[1].Value
+  foreach ($keep in @("TermService", "AudioSrv", "AudioEndpointBuilder", "UmRdpService", "ClipSVC", "LanmanServer", "Dnscache")) {
+    Assert-True (-not ($disabledBlock -match [regex]::Escape($keep))) "core service '$keep' is not disabled"
+  }
+
+  Assert-True (-not ($setupText -match "Write-Host[^\r\n]*TS_AUTHKEY")) "Tailscale auth key is never echoed to the log"
+  Assert-True ($setupText.Contains("RDP_PASSWORD")) "setup.ps1 supports the RDP_PASSWORD secret"
+  Assert-True ($setupText.Contains("generatedPassword")) "setup.ps1 can generate a one-time RDP password"
+
+  # Public VPS Gateway (FRPC) checks: mode is explicit, frpc download is
+  # checksum-pinned, tunnel readiness is verified before publishing, and
+  # gateway tokens are never echoed to the log.
+  foreach ($required in @(
+    "CONNECTION_MODE",
+    "Start-FrpcTunnel",
+    "Stop-FrpcTunnel",
+    "FrpcZipSha256",
+    "frpc_ready",
+    "gateway_tunnel_id"
+  )) {
+    Assert-True ($setupText.Contains($required)) "gateway mode keeps the '$required' step"
+  }
+  Assert-True (-not ($setupText -match "Write-Host[^\r\n]*(FRP_TOKEN|GATEWAY_TUNNEL_TOKEN)")) "gateway tokens are never echoed to the log"
+  $frpcStartIndex = $setupText.IndexOf("function Start-FrpcTunnel")
+  Assert-True ($frpcStartIndex -ge 0 -and $publishIndex -gt $frpcStartIndex) "FRPC tunnel starts before connection details are published"
+}
+
+# ---------------------------------------------------------------------------
+# Workflow
+# ---------------------------------------------------------------------------
+if (-not (Test-Path $workflowPath)) {
+  Fail ".github/workflows/kochengsdex-rdp.yml is missing"
+} else {
+  $workflowText = Get-Content -Raw $workflowPath
+  foreach ($required in @(
+    "name: Kochengsdex RDP Session",
+    "workflow_dispatch:",
+    "contents: write",
+    "runs-on: windows-latest",
+    "timeout-minutes: 360",
+    "actions/checkout@v5",
+    "persist-credentials: true",
+    "secrets.TS_AUTHKEY",
+    "secrets.RDP_USER",
+    "secrets.RDP_PASSWORD",
+    "secrets.SESSION_MINUTES",
+    "secrets.CONNECTION_MODE",
+    "secrets.FRP_SERVER_HOST",
+    "secrets.FRPC_REMOTE_PORT",
+    "secrets.GATEWAY_TUNNEL_TOKEN",
+    "./scripts/setup.ps1"
+  )) {
+    Assert-True ($workflowText.Contains($required)) "workflow contains '$required'"
+  }
+  Assert-True (-not ($workflowText -match "(?m)^\t")) "workflow uses spaces, not tabs"
+}
+
+$workflowFiles = Get-ChildItem (Join-Path $root ".github\workflows") -File
+$legacyPattern = "pen" + "ny"
+Assert-True (-not ($workflowFiles.Name -match $legacyPattern)) "no legacy workflow filename remains"
+
+# ---------------------------------------------------------------------------
+# Branding and forbidden content
+# ---------------------------------------------------------------------------
+$textExtensions = @(".ps1", ".psm1", ".yml", ".yaml", ".md", ".json", ".txt", ".gitignore")
+$textFiles = Get-ChildItem $root -Recurse -File | Where-Object {
+  $_.FullName -notmatch "\\_extract\\|\\\.git\\|\\node_modules\\" -and
+  ($textExtensions -contains $_.Extension -or $_.Name -eq ".gitignore")
+}
+
+$leftoverBrand = @()
+foreach ($file in $textFiles) {
+  if ((Get-Content -Raw $file.FullName) -match $legacyPattern) {
+    $leftoverBrand += $file.FullName.Substring($root.Length + 1)
+  }
+}
+Assert-True ($leftoverBrand.Count -eq 0) "legacy branding is fully removed"
+if ($leftoverBrand.Count -gt 0) {
+  Write-Host "       remaining files: $($leftoverBrand -join ', ')"
+}
+
+$secretPattern = "(tskey-[A-Za-z0-9]+|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})"
+$secretHits = @()
+foreach ($file in $textFiles) {
+  if ((Get-Content -Raw $file.FullName) -match $secretPattern) {
+    $secretHits += $file.FullName.Substring($root.Length + 1)
+  }
+}
+Assert-True ($secretHits.Count -eq 0) "no hard-coded tokens were found"
+if ($secretHits.Count -gt 0) {
+  Write-Host "       files: $($secretHits -join ', ')"
+}
+
+# ---------------------------------------------------------------------------
+# Wallpaper
+# ---------------------------------------------------------------------------
+if (-not (Test-Path $wallpaperPath)) {
+  Fail "assets/kochengsdex-wallpaper.jpg is missing"
+} else {
+  Add-Type -AssemblyName System.Drawing
+  $sizeKb = [math]::Round((Get-Item $wallpaperPath).Length / 1KB, 1)
+  $image = [System.Drawing.Image]::FromFile($wallpaperPath)
+  try {
+    Assert-True ($image.Width -ge 2560 -and $image.Height -ge 1440) "wallpaper is high resolution ($($image.Width)x$($image.Height))"
+    Assert-True ($image.Width -gt $image.Height) "wallpaper uses a landscape aspect ratio"
+    Assert-True ((Get-Item $wallpaperPath).Length -lt 2MB) "wallpaper stays lightweight ($sizeKb KB)"
+  } finally {
+    $image.Dispose()
+  }
+}
+
+# ---------------------------------------------------------------------------
+# Connection payload
+# ---------------------------------------------------------------------------
+if (-not (Test-Path $connectionPath)) {
+  Fail "connection.json is missing"
+} else {
+  try {
+    $connection = Get-Content -Raw $connectionPath | ConvertFrom-Json
+    Assert-True ($connection.brand -eq "Kochengsdex") "connection.json carries the Kochengsdex brand"
+    Assert-True ($connection.port -eq 3389) "connection.json stores the RDP port"
+    Assert-True ($connection.PSObject.Properties.Name -contains "ready") "connection.json exposes a readiness flag"
+    Assert-True ($connection.PSObject.Properties.Name -contains "username") "connection.json exposes the RDP username"
+    Assert-True ($connection.PSObject.Properties.Name -contains "ip") "connection.json exposes the tailnet address"
+  } catch {
+    Fail "connection.json is not valid JSON: $($_.Exception.Message)"
+  }
+}
+
+# ---------------------------------------------------------------------------
+# Result
+# ---------------------------------------------------------------------------
+Write-Host ""
+if ($failures.Count -eq 0) {
+  Write-Host "All Kochengsdex validation checks passed." -ForegroundColor Green
+  exit 0
+}
+
+Write-Host "$($failures.Count) validation check(s) failed." -ForegroundColor Red
+exit 1
