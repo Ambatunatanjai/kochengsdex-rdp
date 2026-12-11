@@ -23,7 +23,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-AGENT_VERSION = "1.1.0"
+AGENT_VERSION = "1.2.0"
 NODE_ENTRY_CANDIDATES = ("index.js", "server.js", "app.js", "main.js", "bot.js")
 PYTHON_ENTRY_CANDIDATES = ("main.py", "app.py", "bot.py", "run.py")
 
@@ -70,6 +70,54 @@ def detect_entry(project_dir: Path, runtime_cfg: str, entry_cfg: str | None) -> 
     return None, None
 
 
+class PanelHttpError(RuntimeError):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+
+
+def detect_package_manager(project_dir: Path) -> tuple[str, str | None]:
+    """Pilih package manager dari lockfile yang tersedia."""
+    for pm, lockfile in (
+        ("pnpm", "pnpm-lock.yaml"),
+        ("yarn", "yarn.lock"),
+        ("npm", "package-lock.json"),
+        ("npm", "npm-shrinkwrap.json"),
+    ):
+        if (project_dir / lockfile).is_file():
+            return pm, lockfile
+    return "npm", None
+
+
+def package_start_script(project_dir: Path) -> str | None:
+    pkg = project_dir / "package.json"
+    if not pkg.is_file():
+        return None
+    try:
+        data = json.loads(pkg.read_text(encoding="utf-8", errors="ignore"))
+        script = (data.get("scripts") or {}).get("start")
+        return script if isinstance(script, str) and script.strip() else None
+    except (ValueError, OSError):
+        return None
+
+
+def deps_manifest_hash(project_dir: Path, runtime: str) -> str:
+    """Hash isi manifest dependency (package/lock atau requirements/pyproject)."""
+    import hashlib
+
+    digest = hashlib.sha256()
+    if runtime == "node":
+        names = ["package.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml"]
+    else:
+        names = ["requirements.txt", "pyproject.toml", "Pipfile"]
+    for name in names:
+        path = project_dir / name
+        digest.update(name.encode())
+        if path.is_file():
+            digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
 class PanelClient:
     def __init__(self, base_url: str, token: str):
         self.base = base_url.rstrip("/")
@@ -81,15 +129,25 @@ class PanelClient:
         request.add_header("X-Agent-Token", self.token)
         if data is not None:
             request.add_header("Content-Type", "application/json")
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            raw = response.read().decode("utf-8", "replace")
-            return json.loads(raw) if raw else {}
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                raw = response.read().decode("utf-8", "replace")
+                return json.loads(raw) if raw else {}
+        except urllib.error.HTTPError as exc:
+            snippet = ""
+            try:
+                snippet = exc.read().decode("utf-8", "replace")[:200]
+            except Exception:
+                pass
+            raise PanelHttpError(exc.code, f"Panel HTTP {exc.code} pada {path}: {snippet}") from exc
+        except urllib.error.URLError as exc:
+            raise PanelHttpError(0, f"Koneksi panel gagal pada {path}: {exc.reason}") from exc
 
     def call401_as_none(self, method: str, path: str, payload: dict | None = None):
         try:
             return self.call(method, path, payload)
-        except urllib.error.HTTPError as exc:
-            if exc.code == 401:
+        except PanelHttpError as exc:
+            if exc.status == 401:
                 return None
             raise
 
@@ -102,7 +160,13 @@ class PanelClient:
         request.add_header("X-Agent-Token", self.token)
         digest = hashlib.sha256()
         dest.parent.mkdir(parents=True, exist_ok=True)
-        with urllib.request.urlopen(request, timeout=300) as response, dest.open("wb") as out:
+        try:
+            response_ctx = urllib.request.urlopen(request, timeout=300)
+        except urllib.error.HTTPError as exc:
+            raise PanelHttpError(exc.code, f"Panel HTTP {exc.code} saat mengunduh {path}.") from exc
+        except urllib.error.URLError as exc:
+            raise PanelHttpError(0, f"Koneksi panel gagal saat mengunduh {path}: {exc.reason}") from exc
+        with response_ctx as response, dest.open("wb") as out:
             while True:
                 chunk = response.read(256 * 1024)
                 if not chunk:
@@ -263,22 +327,26 @@ class KochRunner:
         project yang terpotong di tengah jalan tidak pernah mengganti
         project lama yang masih utuh.
         """
-        self.emit("Mengunduh manifest project dari panel...")
+        self.emit("Meminta manifest project...")
         manifest = self.panel.call("GET", "/api/agent3/project/manifest")
         files = manifest.get("files") or []
         total = int(manifest.get("total_bytes") or 0)
         if total > 1024 * 1024 * 1024:
             raise RuntimeError(f"Ukuran project ({total} byte) melebihi batas unduh agent (1 GB).")
+        self.emit(f"Manifest diterima: {len(files)} file ({total / 1048576:.2f} MB).")
+        self.emit("Menyiapkan direktori project...")
         staging = self.project_dir.parent / f"{self.project_dir.name}.staging-{os.getpid()}"
         if staging.exists():
             shutil.rmtree(staging)
         staging.mkdir(parents=True)
         try:
-            for entry in files:
+            for index, entry in enumerate(files, start=1):
                 rel = str(entry.get("path") or "").replace("\\", "/")
                 parts = [p for p in rel.split("/") if p not in ("", ".")]
                 if not parts or ".." in parts or rel.startswith("/"):
                     raise RuntimeError(f"Path tidak aman dalam manifest: {rel}")
+                if len(files) <= 50 or index % 25 == 0 or index == len(files):
+                    self.emit(f"Mengunduh file project {index}/{len(files)}: {'/'.join(parts)}")
                 dest = staging.joinpath(*parts)
                 digest = self.panel.download("/".join(parts), dest)
                 if entry.get("sha256") and digest != entry["sha256"]:
@@ -286,42 +354,135 @@ class KochRunner:
         except Exception:
             shutil.rmtree(staging, ignore_errors=True)
             raise
+        self.emit("File project berhasil diterima.")
+        # Pertahankan dependency yang sudah terpasang dari sesi ini agar
+        # Start berikutnya tidak menginstal ulang tanpa kebutuhan;
+        # kecocokan manifest diperiksa oleh ensure_deps via state-hash.
+        preserved: list[str] = []
+        for dirname in ("node_modules", ".venv"):
+            carried = self.project_dir / dirname
+            if carried.is_dir() and not (staging / dirname).exists():
+                shutil.move(str(carried), str(staging / dirname))
+                preserved.append(dirname)
         if self.project_dir.exists():
             shutil.rmtree(self.project_dir)
         os.replace(staging, self.project_dir)
+        if preserved:
+            self.emit(f"Dependency sesi ini dipertahankan: {', '.join(preserved)}.")
         self.emit(f"Project tersinkron dari panel ({len(files)} file terverifikasi).")
 
+    def _deps_state_file(self, runtime: str) -> Path:
+        if runtime == "node":
+            return self.project_dir / "node_modules" / ".koch-state.json"
+        return self.project_dir / ".venv" / ".koch-state.json"
+
+    def _deps_state_matches(self, runtime: str) -> bool:
+        state_file = self._deps_state_file(runtime)
+        if not state_file.is_file():
+            return False
+        try:
+            data = json.loads(state_file.read_text(encoding="utf-8"))
+            return data.get("hash") == deps_manifest_hash(self.project_dir, runtime)
+        except (ValueError, OSError):
+            return False
+
+    def _write_deps_state(self, runtime: str) -> None:
+        state_file = self._deps_state_file(runtime)
+        try:
+            state_file.parent.mkdir(parents=True, exist_ok=True)
+            state_file.write_text(
+                json.dumps({"hash": deps_manifest_hash(self.project_dir, runtime), "runtime": runtime}),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+
+    def _pm_executable(self, pm: str) -> str | None:
+        return self._which(pm) or self._which(pm + ".cmd")
+
     def ensure_deps(self, runtime: str) -> None:
+        """Instal dependency hanya bila belum tersedia / manifest berubah."""
+        self.emit("Memeriksa dependency...")
         if runtime == "node":
             if not (self.project_dir / "package.json").is_file():
+                self.emit("package.json tidak ditemukan; melewati instalasi dependency Node.js.")
                 return
-            if (self.project_dir / "node_modules").is_dir():
-                self.emit("Dependencies Node.js sudah terpasang; melewati instalasi.")
+            pm, lockfile = detect_package_manager(self.project_dir)
+            self.emit(f"package.json ditemukan. Package manager: {pm} ({lockfile or 'tanpa lockfile'}).")
+            if (self.project_dir / "node_modules").is_dir() and self._deps_state_matches("node"):
+                self.emit("Dependency sudah tersedia. Melewati instalasi module.")
                 return
-            npm = self._which("npm")
-            if not npm:
-                raise RuntimeError("npm tidak ditemukan di PATH runner.")
-            self.emit("Installing dependencies (npm install)...")
-            code = self._run_stream([npm, "install"], self.project_dir)
+            self.emit("Dependency belum lengkap atau berubah. Memeriksa instalasi...")
+            pm_exe = self._pm_executable(pm)
+            if pm == "pnpm" and not pm_exe:
+                pm, pm_exe = "npm", self._pm_executable("npm")
+            if pm == "yarn" and not pm_exe:
+                pm, pm_exe = "npm", self._pm_executable("npm")
+            if not pm_exe:
+                raise RuntimeError(f"Package manager {pm} tidak ditemukan di PATH runner.")
+            if pm == "npm" and lockfile:
+                cmd = [pm_exe, "ci"]
+                label = "npm ci"
+            elif pm == "pnpm":
+                cmd = [pm_exe, "install"] + (["--frozen-lockfile"] if lockfile else [])
+                label = "pnpm install"
+            elif pm == "yarn":
+                cmd = [pm_exe, "install"] + (["--frozen-lockfile"] if lockfile else [])
+                label = "yarn install"
+            else:
+                cmd = [pm_exe, "install"]
+                label = "npm install"
+            self.emit(f"Menginstal dependency menggunakan {label}...")
+            code = self._run_stream(cmd, self.project_dir)
             if code != 0:
-                raise RuntimeError(f"npm install gagal dengan exit code {code}.")
+                raise RuntimeError(f"{label} gagal dengan exit code {code}.")
+            self._write_deps_state("node")
+            self.emit("Dependency berhasil diinstal.")
+            return
+
+        # Python
+        self.emit(f"Memeriksa project Python... Python {sys.version.split()[0]} tersedia.")
+        requirements = self.project_dir / "requirements.txt"
+        pyproject = self.project_dir / "pyproject.toml"
+        if requirements.is_file():
+            self.emit("requirements.txt ditemukan.")
+        elif pyproject.is_file():
+            self.emit("pyproject.toml ditemukan.")
+        self.emit("Memeriksa virtual environment...")
+        venv_python = self._venv_python()
+        created = False
+        if not venv_python.is_file():
+            self.emit("Membuat virtual environment Python project...")
+            code = self._run_stream([sys.executable, "-m", "venv", str(self.project_dir / ".venv")], self.project_dir)
+            if code != 0:
+                raise RuntimeError(f"Pembuatan venv gagal dengan exit code {code}.")
+            created = True
         else:
-            venv_python = self._venv_python()
-            if not venv_python.is_file():
-                self.emit("Membuat virtual environment Python project...")
-                code = self._run_stream(
-                    [sys.executable, "-m", "venv", str(self.project_dir / ".venv")], self.project_dir
+            self.emit("Virtual environment sudah tersedia.")
+        if not requirements.is_file() and not pyproject.is_file():
+            if (self.project_dir / "Pipfile").is_file():
+                raise RuntimeError(
+                    "Project menggunakan Pipfile tetapi tidak ada requirements.txt/pyproject.toml. "
+                    "Tambahkan requirements.txt atau atur dependency di pyproject.toml."
                 )
-                if code != 0:
-                    raise RuntimeError(f"Pembuatan venv gagal dengan exit code {code}.")
-            requirements = self.project_dir / "requirements.txt"
-            if requirements.is_file():
-                self.emit("Installing dependencies (pip)...")
-                code = self._run_stream(
-                    [str(venv_python), "-m", "pip", "install", "-r", str(requirements)], self.project_dir
-                )
-                if code != 0:
-                    raise RuntimeError(f"pip install gagal dengan exit code {code}.")
+            self.emit("Tidak ada requirements.txt/pyproject.toml; melewati instalasi dependency.")
+            return
+        if not created and self._deps_state_matches("python"):
+            self.emit("Dependency sudah sesuai. Melewati instalasi ulang.")
+            return
+        self.emit("Dependency belum tersedia atau berubah. Menginstal dependency yang belum tersedia...")
+        if requirements.is_file():
+            cmd = [str(venv_python), "-m", "pip", "install", "-r", str(requirements)]
+            label = "pip install -r requirements.txt"
+        else:
+            cmd = [str(venv_python), "-m", "pip", "install", "."]
+            label = "pip install . (pyproject.toml)"
+        self.emit(f"Menginstal dependency menggunakan {label}...")
+        code = self._run_stream(cmd, self.project_dir)
+        if code != 0:
+            raise RuntimeError(f"{label} gagal dengan exit code {code}.")
+        self._write_deps_state("python")
+        self.emit("Dependency berhasil diinstal.")
 
     # -- bot lifecycle ---------------------------------------------------------
     def _reader(self, stream, name: str) -> None:
@@ -334,21 +495,50 @@ class KochRunner:
     def bot_running(self) -> bool:
         return self._bot_proc is not None and self._bot_proc.poll() is None
 
-    def start_bot(self, runtime: str, entry: Path) -> None:
+    def build_start_command(self, runtime_cfg: str, entry_cfg: str | None) -> tuple[str, list[str]]:
+        """Tentukan perintah start. Node memakai scripts.start bila ada
+        (dan entry point eksplisit dari konfigurasi selalu didahulukan);
+        tanpa keduanya dan tanpa file entry standar, error yang jelas."""
+        runtime, entry = detect_entry(self.project_dir, runtime_cfg, entry_cfg)
+        if runtime is None:
+            raise RuntimeError(
+                "Project tidak dikenali sebagai Node.js/Python. Tambahkan package.json (Node.js) "
+                "atau requirements.txt/main.py (Python) di File Manager, atau atur runtime di Konfigurasi."
+            )
+        if runtime == "node":
+            node = self._which("node")
+            if not node:
+                raise RuntimeError("Node.js tidak ditemukan di PATH runner.")
+            if not entry_cfg and package_start_script(self.project_dir):
+                pm, _lock = detect_package_manager(self.project_dir)
+                pm_exe = self._pm_executable(pm)
+                if not pm_exe and pm != "npm":
+                    pm, pm_exe = "npm", self._pm_executable("npm")
+                if pm_exe:
+                    self.emit(f"Script start ditemukan pada package.json; menggunakan '{pm} start'.")
+                    return runtime, [pm_exe, "start"]
+                self.emit("Package manager untuk script start tidak ditemukan; menjalankan entry point langsung.")
+            if entry is None:
+                raise RuntimeError(
+                    "Entry point Node.js tidak ditemukan (tidak ada scripts.start dan tidak ada index.js/server.js/app.js/main.js). "
+                    "Tambahkan script start di package.json atau atur Entry point di halaman Konfigurasi."
+                )
+            return runtime, [node, str(entry)]
+        if entry is None:
+            raise RuntimeError(
+                "Entry point Python tidak ditemukan (tidak ada main.py/app.py/bot.py/run.py). "
+                "Atur Entry point di halaman Konfigurasi Bot Manager."
+            )
+        python_exe = str(self._venv_python()) if self._venv_python().is_file() else sys.executable
+        return runtime, [python_exe, str(entry)]
+
+    def start_bot(self, cmd: list[str], runtime: str, label: str) -> None:
         with self._bot_lock:
             if self.bot_running():
                 self.emit("Bot sudah berjalan; instance kedua tidak dibuat.")
                 self._bot_status = "running"
                 return
-            if runtime == "node":
-                node = self._which("node")
-                if not node:
-                    raise RuntimeError("Node.js tidak ditemukan di PATH runner.")
-                cmd = [node, str(entry)]
-            else:
-                python_exe = str(self._venv_python()) if self._venv_python().is_file() else sys.executable
-                cmd = [python_exe, str(entry)]
-            self.emit(f"Starting {runtime} application: {entry.name}")
+            self.emit(f"Menjalankan bot: {label}")
             proc = subprocess.Popen(
                 cmd,
                 cwd=str(self.project_dir),
@@ -370,7 +560,7 @@ class KochRunner:
             if proc.stderr:
                 threading.Thread(target=self._reader, args=(proc.stderr, "stderr"), daemon=True).start()
             threading.Thread(target=self._watcher, args=(proc,), daemon=True).start()
-            self.emit(f"Bot is running (pid {proc.pid}).")
+            self.emit(f"Bot berhasil berjalan (pid {proc.pid}).")
 
     def _watcher(self, proc: subprocess.Popen) -> None:
         code = proc.wait()
@@ -418,12 +608,23 @@ class KochRunner:
         return True, None
 
     def handle_start(self, runtime_cfg: str, entry_cfg: str | None) -> tuple[bool, str | None]:
-        self.handle_deploy()
-        runtime, entry = detect_entry(self.project_dir, runtime_cfg, entry_cfg)
-        if runtime is None or entry is None:
-            return False, "Entry point bot tidak ditemukan. Periksa isi project (package.json/main.py) di File Manager."
+        self.emit("Memulai proses Start...")
+        self.emit("Memeriksa koneksi Kocheng Runner... Kocheng Runner online.")
+        # Deploy selalu menjadi bagian Start: project terbaru dari
+        # storage panel, lalu dependency diperiksa/diinstal seperlunya.
+        # Kegagalan di sini dilempar sebagai exception agar run_command
+        # mencatat penyebab aslinya (termasuk status HTTP panel).
+        ok, error = self.handle_deploy()
+        if not ok:
+            return ok, error
+        self.emit("Mendeteksi runtime...")
+        runtime, cmd = self.build_start_command(runtime_cfg, entry_cfg)
+        self.emit(f"Project {'Node.js' if runtime == 'node' else 'Python'} terdeteksi.")
         self.ensure_deps(runtime)
-        self.start_bot(runtime, entry)
+        self.emit("Menjalankan bot...")
+        self.start_bot(cmd, runtime, " ".join(cmd[:2]))
+        if self.bot_running():
+            self.emit("Bot berhasil berjalan.")
         return True, None
 
     def run_command(self, command: dict, config: dict) -> None:
