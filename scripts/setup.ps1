@@ -136,6 +136,9 @@ function Sync-PersistentData {
       foreach ($file in (Get-ChildItem -Path $source.Path -Recurse -File -Force -ErrorAction SilentlyContinue)) {
         if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
         $relative = $file.FullName.Substring($source.Path.Length).TrimStart("\")
+        # Project bot dikelola storage lokal panel (bukan GitHub) dan
+        # dapat berisi secret bot — jangan pernah snapshot ke repository.
+        if ($source.Name -eq "kochengsdex-data" -and $relative -like "bot-project\*") { continue }
         $candidates.Add([PSCustomObject]@{
           FullName = $file.FullName; Length = [long]$file.Length
           Source = $source.Name; Relative = $relative
@@ -536,8 +539,12 @@ function Restore-PersistentData {
     if (-not (Test-Path $source.Path)) {
       New-Item -ItemType Directory -Path $source.Path -Force | Out-Null
     }
-    & robocopy.exe $saved $source.Path /E /R:1 /W:1 /NFL /NDL /NJH /NJS | Out-Null
-    $restored = Get-ChildItem -Path $saved -Recurse -File -Force -ErrorAction SilentlyContinue
+    # Project bot (bila masih ada salinan legacy di repo) TIDAK direstore
+    # dari GitHub; Kocheng Runner mengunduhnya dari panel saat Deploy.
+    $extraArgs = @()
+    if ($source.Name -eq "kochengsdex-data") { $extraArgs = @("/XD", "bot-project") }
+    & robocopy.exe $saved $source.Path /E /R:1 /W:1 /NFL /NDL /NJH /NJS @extraArgs | Out-Null
+    $restored = Get-ChildItem -Path $saved -Recurse -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notlike "*\bot-project\*" }
     $script:PersistentRestoredFiles += @($restored).Count
     foreach ($file in $restored) { $script:PersistentRestoredBytes += [long]$file.Length }
     Write-Ok "restored $($source.Name): $(@($restored).Count) file(s)"

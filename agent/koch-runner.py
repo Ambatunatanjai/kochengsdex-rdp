@@ -23,7 +23,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-AGENT_VERSION = "1.0.0"
+AGENT_VERSION = "1.1.0"
 NODE_ENTRY_CANDIDATES = ("index.js", "server.js", "app.js", "main.js", "bot.js")
 PYTHON_ENTRY_CANDIDATES = ("main.py", "app.py", "bot.py", "run.py")
 
@@ -92,6 +92,24 @@ class PanelClient:
             if exc.code == 401:
                 return None
             raise
+
+    def download(self, path: str, dest: Path) -> str:
+        """Unduh satu file project; kembalikan SHA-256 isi terunduh."""
+        import hashlib
+        from urllib.parse import quote
+
+        request = urllib.request.Request(f"{self.base}/api/agent3/project/file?path={quote(path)}")
+        request.add_header("X-Agent-Token", self.token)
+        digest = hashlib.sha256()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with urllib.request.urlopen(request, timeout=300) as response, dest.open("wb") as out:
+            while True:
+                chunk = response.read(256 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                out.write(chunk)
+        return digest.hexdigest()
 
 
 class KochRunner:
@@ -236,21 +254,42 @@ class KochRunner:
         return self.project_dir / ".venv" / "Scripts" / "python.exe"
 
     def ensure_project_files(self) -> None:
-        """Cerminkan project dari File Manager (repo) ke direktori kerja.
+        """Deploy dari storage panel: unduh manifest + semua file.
 
-        Mirror penuh: isi lama direktori kerja (termasuk .venv/
-        node_modules basi dari sesi sebelumnya) diganti persis dengan
-        isi project di repository, sehingga file yang dijalankan selalu
-        sama dengan yang terlihat di File Manager website. Dependensi
-        dipasang ulang oleh ensure_deps setelah sinkronisasi ini.
+        File Manager website adalah satu-satunya sumber project
+        (storage lokal panel, bukan GitHub). Setiap file diverifikasi
+        SHA-256 terhadap manifest; hasil unduhan disusun di direktori
+        staging lalu ditukar atomik ke direktori kerja, sehingga
+        project yang terpotong di tengah jalan tidak pernah mengganti
+        project lama yang masih utuh.
         """
-        source = self.repo_root / "persistent-data" / "kochengsdex-data" / "bot-project"
-        if source.is_dir() and self.repo_root.is_dir():
-            if self.project_dir.exists():
-                shutil.rmtree(self.project_dir)
-            shutil.copytree(source, self.project_dir)
-            count = sum(1 for p in self.project_dir.rglob("*") if p.is_file())
-            self.emit(f"Project disinkronkan dari File Manager ({count} file).")
+        self.emit("Mengunduh manifest project dari panel...")
+        manifest = self.panel.call("GET", "/api/agent3/project/manifest")
+        files = manifest.get("files") or []
+        total = int(manifest.get("total_bytes") or 0)
+        if total > 1024 * 1024 * 1024:
+            raise RuntimeError(f"Ukuran project ({total} byte) melebihi batas unduh agent (1 GB).")
+        staging = self.project_dir.parent / f"{self.project_dir.name}.staging-{os.getpid()}"
+        if staging.exists():
+            shutil.rmtree(staging)
+        staging.mkdir(parents=True)
+        try:
+            for entry in files:
+                rel = str(entry.get("path") or "").replace("\\", "/")
+                parts = [p for p in rel.split("/") if p not in ("", ".")]
+                if not parts or ".." in parts or rel.startswith("/"):
+                    raise RuntimeError(f"Path tidak aman dalam manifest: {rel}")
+                dest = staging.joinpath(*parts)
+                digest = self.panel.download("/".join(parts), dest)
+                if entry.get("sha256") and digest != entry["sha256"]:
+                    raise RuntimeError(f"Verifikasi SHA-256 gagal untuk {rel}; deployment dibatalkan.")
+        except Exception:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+        if self.project_dir.exists():
+            shutil.rmtree(self.project_dir)
+        os.replace(staging, self.project_dir)
+        self.emit(f"Project tersinkron dari panel ({len(files)} file terverifikasi).")
 
     def ensure_deps(self, runtime: str) -> None:
         if runtime == "node":
@@ -376,14 +415,6 @@ class KochRunner:
     def handle_deploy(self) -> tuple[bool, str | None]:
         self.emit("Preparing project...")
         self.ensure_project_files()
-        if self.repo_root.is_dir() and (self.repo_root / ".git").exists():
-            git = self._which("git")
-            if git:
-                self.emit("Pulling latest project files from repository...")
-                code = self._run_stream([git, "pull", "--rebase", "--autostash"], self.repo_root, timeout=300)
-                if code != 0:
-                    return False, f"git pull gagal dengan exit code {code}."
-                self.ensure_project_files()
         return True, None
 
     def handle_start(self, runtime_cfg: str, entry_cfg: str | None) -> tuple[bool, str | None]:
