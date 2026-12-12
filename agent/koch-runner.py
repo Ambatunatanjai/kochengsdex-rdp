@@ -13,6 +13,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -26,7 +27,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-AGENT_VERSION = "1.7.2"
+AGENT_VERSION = "1.7.3"
 NODE_ENTRY_CANDIDATES = ("index.js", "server.js", "app.js", "main.js", "bot.js")
 PYTHON_ENTRY_CANDIDATES = ("main.py", "app.py", "bot.py", "run.py")
 
@@ -140,6 +141,79 @@ def package_start_script(project_dir: Path) -> str | None:
         return script if isinstance(script, str) and script.strip() else None
     except (ValueError, OSError):
         return None
+
+
+def package_named_script(project_dir: Path, name: str) -> str | None:
+    pkg = project_dir / "package.json"
+    if not pkg.is_file():
+        return None
+    try:
+        data = json.loads(pkg.read_text(encoding="utf-8", errors="ignore"))
+        script = (data.get("scripts") or {}).get(name)
+        return script if isinstance(script, str) and script.strip() else None
+    except (ValueError, OSError):
+        return None
+
+
+def parse_env_prefixed_command(script: str) -> tuple[dict[str, str], list[str]] | None:
+    """Uraikan perintah start berprefiks env POSIX / cross-env.
+
+    Contoh: "NODE_ENV=development node index.js" atau
+    "cross-env NODE_ENV=production node server.js" →
+    ({"NODE_ENV": "development"}, ["node", "index.js"]).
+    Mengembalikan None bila script tidak berbentuk itu (perintah biasa
+    lewat npm start tetap dipakai apa adanya).
+    """
+    try:
+        tokens = shlex.split(script, posix=True)
+    except ValueError:
+        return None
+    if not tokens:
+        return None
+    idx = 0
+    used_cross_env = tokens[0] == "cross-env"
+    if used_cross_env:
+        idx = 1
+    env: dict[str, str] = {}
+    while idx < len(tokens):
+        match = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", tokens[idx])
+        if not match:
+            break
+        env[match.group(1)] = match.group(2)
+        idx += 1
+    rest = tokens[idx:]
+    if not rest or rest[0] != "node":
+        return None
+    if not env and not used_cross_env:
+        return None
+    return env, rest
+
+
+_MSVC_CHECKED = False
+_MSVC_AVAILABLE = False
+
+
+def _has_windows_compiler() -> bool:
+    """True bila C++ compiler tersedia untuk node-gyp di host ini.
+
+    Di luar Windows selalu True (gcc/clang umumnya ada; jangan lewati
+    rebuild native di Linux berdasarkan tebakan).
+    """
+    global _MSVC_CHECKED, _MSVC_AVAILABLE
+    if not sys.platform.startswith("win"):
+        return True
+    if _MSVC_CHECKED:
+        return _MSVC_AVAILABLE
+    _MSVC_CHECKED = True
+    if shutil.which("cl"):
+        _MSVC_AVAILABLE = True
+        return True
+    vs_root = Path(r"C:\Program Files\Microsoft Visual Studio")
+    try:
+        _MSVC_AVAILABLE = vs_root.is_dir() and any(vs_root.iterdir())
+    except OSError:
+        _MSVC_AVAILABLE = False
+    return _MSVC_AVAILABLE
 
 
 def deps_manifest_hash(project_dir: Path, runtime: str) -> str:
@@ -727,6 +801,8 @@ class KochRunner:
         self._bot_runtime: str | None = None
         self._bot_output_tail: list[str] = []
         self._bot_reader_threads: list[threading.Thread] = []
+        self._start_env_overrides: dict[str, str] = {}
+        self._prestart_pending: bool = False
         self._session_id = None
         self._exit_reason = "shutdown"
         self._auto_start_done = False
@@ -1439,14 +1515,42 @@ class KochRunner:
                     # mengulang tanpa selesai.
                     if not _meta_matches_platform(meta):
                         continue
-                    if not (base.joinpath(*key.split("/")) / "package.json").is_file():
+                    pkg_dir = base.joinpath(*key.split("/"))
+                    if not (pkg_dir / "package.json").is_file():
                         continue
                     # Semua tingkat tree: paket nested (node_modules/a/node_modules/b)
                     # yang script-nya dilewati fase 1 tetap harus di-rebuild walau
                     # namanya sudah muncul sebagai top-level — npm rebuild <nama>
                     # menangani instance bernama sama di seluruh tree.
                     tail = key.rsplit("node_modules/", 1)[-1].strip("/")
-                    if tail and tail not in seen_names:
+                    # Nama tidak valid tidak pernah masuk command builder:
+                    # `npm rebuild <nama>` hanya menerima nama package
+                    # bersih — tidak ada argumen "-" atau kosong liar.
+                    if not tail or tail == "-" or any(ch.isspace() for ch in tail):
+                        continue
+                    # Paket yang berstatus optional di lockfile tidak
+                    # di-rebuild: ketiadaannya adalah degradasi fitur
+                    # opsional, bukan alasan instalasi diulang.
+                    if meta.get("optional"):
+                        continue
+                    # Script node-gyp tanpa compiler C++ hanya menghasilkan
+                    # kompilasi gagal berulang (kelas cpu-features). Lewati
+                    # secara terbuka; validator tetap menilai paket sesuai
+                    # sifat wajib/opsionalnya setelah instalasi.
+                    try:
+                        installed_meta = json.loads(
+                            (pkg_dir / "package.json").read_text(encoding="utf-8", errors="ignore")
+                        )
+                    except (ValueError, OSError):
+                        installed_meta = {}
+                    scripts_map = installed_meta.get("scripts") or {}
+                    if any("node-gyp" in str(v) for v in scripts_map.values()) and not _has_windows_compiler():
+                        self.emit(
+                            f"Melewati rebuild {tail}: script node-gyp membutuhkan C++ compiler "
+                            "yang tidak tersedia di runner ini."
+                        )
+                        continue
+                    if tail not in seen_names:
                         seen_names.add(tail)
                         names.append(tail)
                 return names
@@ -1476,6 +1580,8 @@ class KochRunner:
                 if not _meta_matches_platform(meta):
                     continue
                 scripts = meta.get("scripts") or {}
+                if any("node-gyp" in str(v) for v in scripts.values()) and not _has_windows_compiler():
+                    continue
                 if any(k in scripts for k in ("preinstall", "install", "postinstall")):
                     names.append(cand.name if cand.parent == root else f"{cand.parent.name}/{cand.name}")
         return names
@@ -1964,7 +2070,29 @@ class KochRunner:
             node = self._select_node_executable(base)
             if not node:
                 raise RuntimeError("Node.js tidak ditemukan di PATH runner.")
-            if not entry_cfg and package_start_script(base):
+            self._start_env_overrides = {}
+            self._prestart_pending = False
+            start_script = package_start_script(base) if not entry_cfg else None
+            if start_script:
+                # Windows CMD tidak mengenal prefiks env POSIX
+                # ("NODE_ENV=development node index.js" → 'NODE_ENV' is not
+                # recognized ...). Bila script start berbentuk itu (atau
+                # cross-env ... node ...) dan perintah intinya `node ...`,
+                # jalankan node langsung dengan env yang sama sebagai
+                # environment proses — perilaku NODE_ENV tidak berubah,
+                # dan prestart tetap dijalankan handle_start sebelumnya.
+                parsed = parse_env_prefixed_command(start_script)
+                if parsed is not None and sys.platform.startswith("win"):
+                    env_overrides, rest = parsed
+                    self._start_env_overrides = env_overrides
+                    if package_named_script(base, "prestart"):
+                        self._prestart_pending = True
+                    self.emit(
+                        "Script start memakai prefiks environment POSIX yang tidak dikenali Windows CMD; "
+                        f"menjalankan node langsung dengan environment {env_overrides} "
+                        + ("setelah menjalankan prestart." if self._prestart_pending else ".")
+                    )
+                    return runtime, [node, *rest[1:]], base
                 pm, _lock = detect_package_manager(base)
                 pm_exe = self._pm_for_node(node, pm)
                 if not pm_exe and pm != "npm":
@@ -1996,6 +2124,8 @@ class KochRunner:
                 return
             work_dir = cwd or self.project_dir
             self.emit(f"Menjalankan bot: {label} (cwd={work_dir}) perintah: {' '.join(str(c) for c in cmd)}")
+            child_env = self._child_env()
+            child_env.update(self._start_env_overrides or {})
             try:
                 proc = subprocess.Popen(
                     cmd,
@@ -2006,7 +2136,7 @@ class KochRunner:
                     encoding="utf-8",
                     errors="replace",
                     bufsize=1,
-                    env=self._child_env(),
+                    env=child_env,
                 )
             except OSError as exc:
                 raise RuntimeError(
@@ -2100,6 +2230,28 @@ class KochRunner:
         runtime, cmd, base = self.build_start_command(runtime_cfg, entry_cfg)
         self.emit(f"Project {'Node.js' if runtime == 'node' else 'Python'} terdeteksi.")
         self.ensure_deps(runtime, base)
+        if getattr(self, "_prestart_pending", False):
+            # Start script di-transform dari bentuk POSIX-env (Windows):
+            # jalankan prestart yang sama seperti yang npm lakukan,
+            # sebelum bot dimulai. Kegagalannya dilaporkan dengan tail
+            # output asli, bukan disembunyikan.
+            self._prestart_pending = False
+            pm_name, _lock = detect_package_manager(base)
+            node_exe = self._select_node_executable(base)
+            pm_exe = self._pm_for_node(node_exe, pm_name)
+            if not pm_exe and pm_name != "npm":
+                pm_exe = self._pm_for_node(node_exe, "npm")
+            if not pm_exe:
+                raise RuntimeError("Package manager tidak ditemukan untuk menjalankan script prestart.")
+            self.emit("Menjalankan script prestart project...")
+            pre_code = self._run_stream(
+                [pm_exe, "run", "prestart"], base, timeout=900, env=self._child_env()
+            )
+            if pre_code != 0:
+                raise RuntimeError(
+                    f"Script prestart gagal dengan exit code {pre_code}: "
+                    f"{summarize_install_failure(self._output_tail)}"
+                )
         self.emit("Menjalankan bot...")
         self.start_bot(cmd, runtime, " ".join(cmd[:2]), cwd=base)
         # Verifikasi nyata: beri proses sesaat untuk crash awal (import
