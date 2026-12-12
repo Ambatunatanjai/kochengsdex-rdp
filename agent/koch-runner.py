@@ -27,7 +27,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-AGENT_VERSION = "1.8.0"
+AGENT_VERSION = "1.9.0"
 NODE_ENTRY_CANDIDATES = ("index.js", "server.js", "app.js", "main.js", "bot.js")
 PYTHON_ENTRY_CANDIDATES = ("main.py", "app.py", "bot.py", "run.py")
 
@@ -858,6 +858,7 @@ class KochRunner:
         self._start_env_overrides: dict[str, str] = {}
         self._prestart_pending: bool = False
         self._preferred_node_major: int | None = None
+        self._preferred_python_version: str | None = None
         self._cpu_sample: tuple[int, float, int] | None = None  # (pid, monotonic, ticks 100ns)
         self._stdin_lock = threading.Lock()
         self._session_id = None
@@ -1469,6 +1470,45 @@ class KochRunner:
         except Exception as exc:
             self.emit(f"Unduhan Node.js {major}.x gagal: {type(exc).__name__}: {exc}", "stderr")
             return None
+
+    def _select_python_executable(self, base: Path) -> str:
+        """Interpreter Python pilihan bot (toolcache), fallback bawaan.
+
+        Versi pilihan hanya dicari di toolcache runner
+        (Python/<major.minor>/x64) — tidak ada unduhan Python diam-diam.
+        Bila tidak tersedia, istirahat ke interpreter runner dengan
+        peringatan terbuka, bukan gagal diam-diam.
+        """
+        preferred = self._preferred_python_version
+        if preferred:
+            roots: list[Path] = []
+            tool_cache = (os.environ.get("RUNNER_TOOL_CACHE") or "").strip()
+            if tool_cache:
+                roots.append(Path(tool_cache) / "Python")
+            roots.append(Path(r"C:\hostedtoolcache\windows\Python"))
+            exe_name = "python.exe" if sys.platform.startswith("win") else "python"
+            arch_dir = "x64" if sys.platform.startswith("win") else "x64"
+            for root in roots:
+                try:
+                    if not root.is_dir():
+                        continue
+                    for version_dir in sorted(root.iterdir()):
+                        parsed = parse_node_version(version_dir.name)
+                        if parsed is None:
+                            continue
+                        if f"{parsed[0]}.{parsed[1]}" != preferred:
+                            continue
+                        exe = version_dir / arch_dir / exe_name
+                        if exe.is_file():
+                            return str(exe)
+                except OSError:
+                    continue
+            self.emit(
+                f"Python {preferred} yang dipilih tidak tersedia di toolcache runner ini; "
+                "menggunakan interpreter bawaan runner.",
+                "stderr",
+            )
+        return sys.executable
 
     def _pm_for_node(self, node_exe: str | None, pm: str) -> str | None:
         """Executable package manager yang sebungkus dengan Node terpilih."""
@@ -2162,7 +2202,9 @@ class KochRunner:
         created = False
         if not venv_python.is_file():
             self.emit("Membuat virtual environment Python project...")
-            code = self._run_stream([sys.executable, "-m", "venv", str(base / ".venv")], base)
+            code = self._run_stream(
+                [self._select_python_executable(base), "-m", "venv", str(base / ".venv")], base
+            )
             if code != 0:
                 raise RuntimeError(f"Pembuatan venv gagal dengan exit code {code}.")
             created = True
@@ -2298,7 +2340,7 @@ class KochRunner:
                 "Entry point Python tidak ditemukan (tidak ada main.py/app.py/bot.py/run.py). "
                 "Atur Entry point di halaman Konfigurasi Bot Manager."
             )
-        python_exe = str(self._venv_python(base)) if self._venv_python(base).is_file() else sys.executable
+        python_exe = str(self._venv_python(base)) if self._venv_python(base).is_file() else self._select_python_executable(base)
         return runtime, [python_exe, str(entry)], base
 
     def start_bot(self, cmd: list[str], runtime: str, label: str, cwd: Path | None = None) -> None:
@@ -2492,6 +2534,8 @@ class KochRunner:
 
     def run_command(self, command: dict, config: dict) -> None:
         self._preferred_node_major = coerce_node_major(config.get("node_version"))
+        _py = str(config.get("python_version") or "")
+        self._preferred_python_version = _py if _py in {"3.11", "3.12", "3.13", "3.14"} else None
         ctype = command.get("type")
         ok, error = True, None
         try:
@@ -2634,8 +2678,18 @@ class KochRunner:
                 break
             config = result.get("config") or config
             self._preferred_node_major = coerce_node_major(config.get("node_version"))
-            for console_input in result.get("inputs") or []:
+            py_ver = str(config.get("python_version") or "")
+            self._preferred_python_version = py_ver if py_ver in {"3.11", "3.12", "3.13", "3.14"} else None
+            inputs_now = result.get("inputs") or []
+            for console_input in inputs_now:
                 self.write_stdin(str(console_input.get("text") or ""))
+            if inputs_now:
+                # Echo input harus sampai ke Console segera, tidak
+                # menunggu siklus flush berikutnya.
+                try:
+                    self._flush_events()
+                except Exception:
+                    pass
             commands = result.get("commands") or []
             if commands and not self._command_busy():
                 # Worker thread mengeksekusi berurutan; loop utama tidak
@@ -2659,7 +2713,10 @@ class KochRunner:
                     self._bot_status = "error"
                     self._bot_error = error
                     self.emit(f"Auto Start gagal: {error}", "stderr")
-            self._shutdown.wait(3)
+            # Saat bot berjalan, poll lebih rapat agar input console
+            # sampai ke stdin bot dalam ~1 detik, bukan tertunda siklus
+            # panjang. Saat idle tetap 3 detik hemat resource.
+            self._shutdown.wait(1 if self.bot_running() else 3)
         self.emit(f"Kocheng Runner berhenti: {self._exit_reason}.")
         self.stop_bot()
         # Beri worker perintah berjalan kesempatan menutup diri secara
