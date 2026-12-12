@@ -16,7 +16,30 @@ $WallpaperTask   = "KochengsdexWallpaper"
 $PublicWallpaper = "C:\Users\Public\kochengsdex-wallpaper.jpg"
 $WallpaperScript = "C:\Users\Public\kochengsdex-set-wallpaper.ps1"
 $WallpaperAsset  = Join-Path $PSScriptRoot "..\assets\kochengsdex-wallpaper.jpg"
-$RepoRoot        = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+# RepoRoot ditentukan dari struktur repository yang sebenarnya — bukan
+# tebakan relatif dari lokasi script saja. Urutan:
+#  1. $env:GITHUB_WORKSPACE bila berisi scripts/setup.ps1 (layout normal
+#     hasil actions/checkout: D:\a\<repo>\<repo>).
+#  2. Layout nested template: <root>\rdp\scripts\setup.ps1 -> <root>.
+#  3. Fallback lama: satu tingkat di atas folder scripts.
+$RepoRoot = $null
+$WorkspaceCandidate = [string]$env:GITHUB_WORKSPACE
+if ($WorkspaceCandidate -and (Test-Path -LiteralPath (Join-Path $WorkspaceCandidate "scripts/setup.ps1"))) {
+  $RepoRoot = (Resolve-Path -LiteralPath $WorkspaceCandidate).Path
+}
+if (-not $RepoRoot) {
+  $ScriptParent = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")).Path
+  if ((Split-Path -Leaf $ScriptParent) -eq "rdp" -and (Test-Path -LiteralPath (Join-Path $ScriptParent "scripts/setup.ps1"))) {
+    $NestedRoot = (Resolve-Path -LiteralPath (Join-Path $ScriptParent "..")).Path
+    if (Test-Path -LiteralPath (Join-Path $NestedRoot ".github/workflows/kochengsdex-rdp.yml")) {
+      $RepoRoot = $NestedRoot
+    }
+  }
+  if (-not $RepoRoot) { $RepoRoot = $ScriptParent }
+}
+Write-Host "[Kochengsdex] Workspace : $(if ($WorkspaceCandidate) { $WorkspaceCandidate } else { '(GITHUB_WORKSPACE not set)' })"
+Write-Host "[Kochengsdex] Script dir: $PSScriptRoot"
+Write-Host "[Kochengsdex] Repo root : $RepoRoot"
 
 # Persistent data: runner bersifat ephemeral, jadi data kerja disimpan
 # sebagai file di persistent-data/ pada repository milik pengguna sendiri.
@@ -119,6 +142,7 @@ function Get-PersistentFingerprint {
     if (-not (Test-Path $source.Path)) { continue }
     foreach ($file in (Get-ChildItem -Path $source.Path -Recurse -File -Force -ErrorAction SilentlyContinue)) {
       if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+      if ($file.FullName -match '\\(node_modules|\.venv|__pycache__|\.cache)\\') { continue }
       $count++
       if ($file.LastWriteTimeUtc.Ticks -gt $latestTicks) { $latestTicks = $file.LastWriteTimeUtc.Ticks }
       if ($count -ge 20000) { break }
@@ -128,54 +152,155 @@ function Get-PersistentFingerprint {
   return "$count|$latestTicks"
 }
 
+$script:PersistentIncludeSecrets = ($env:PERSISTENT_INCLUDE_SECRETS -eq "1")
+
+function Test-PersistentRegenerable {
+  param([string]$Relative)
+  $segments = $Relative -split "\\"
+  foreach ($segment in $segments) {
+    if ($segment -in @("node_modules", ".venv", "__pycache__", ".cache")) { return $true }
+  }
+  return $false
+}
+
+function Test-PersistentSecretFile {
+  param([string]$FileName)
+  if ($FileName -match '^\.env($|\.)') { return $true }
+  if ($FileName -match '(^id_rsa|id_ed25519|\.(pem|key|p12|pfx)$)') { return $true }
+  if ($FileName -match '(?i)(secret|credential)') { return $true }
+  return $false
+}
+
+function Test-PersistentImportant {
+  param([string]$SourceName, [string]$Relative)
+  # Tier 1: state runtime bot (sesi/auth/db di dalam bot-project) tidak
+  # boleh kalah dari file biasa hanya karena ukurannya lebih besar.
+  # Salinan project bot di panel tetap sumber kebenaran kode; yang
+  # benar-benar hilang bila tidak tersnapshot adalah state ini.
+  if ($SourceName -eq "kochengsdex-data" -and $Relative -like "bot-project\*") {
+    $segments = ($Relative -split "\\") | ForEach-Object { $_.ToLowerInvariant() }
+    foreach ($segment in $segments) {
+      if ($segment -in @(".wwebjs_auth", ".wwebjs_store", "auth_info", "auth_info_baileys", "session", "sessions", ".session", ".sessions")) { return $true }
+    }
+    if ($Relative -match '(?i)\.(db|sqlite|sqlite3)$') { return $true }
+    return $false
+  }
+  if ($Relative -match '(?i)\.(db|sqlite|sqlite3)$') { return $true }
+  return $false
+}
+
 function Sync-PersistentData {
   if (-not $PersistentEnabled) { return }
   try {
     Write-Step "Saving persistent data to the repository"
     $candidates = New-Object System.Collections.Generic.List[object]
+    $anySourceExists = $false
     foreach ($source in (Get-PersistentSources)) {
       if (-not (Test-Path $source.Path)) { continue }
+      $anySourceExists = $true
       foreach ($file in (Get-ChildItem -Path $source.Path -Recurse -File -Force -ErrorAction SilentlyContinue)) {
         if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
         $relative = $file.FullName.Substring($source.Path.Length).TrimStart("\")
-        # Project bot dikelola storage lokal panel (bukan GitHub) dan
-        # dapat berisi secret bot — jangan pernah snapshot ke repository.
-        if ($source.Name -eq "kochengsdex-data" -and $relative -like "bot-project\*") { continue }
+        if (Test-PersistentRegenerable $relative) { continue }
         $candidates.Add([PSCustomObject]@{
           FullName = $file.FullName; Length = [long]$file.Length
           Source = $source.Name; Relative = $relative
+          Important = (Test-PersistentImportant $source.Name $relative)
         })
       }
     }
-    # Pilih file terkecil lebih dulu sampai batas total; file raksasa per
-    # file dilewati agar snapshot tidak menembus batas repo GitHub.
+    if (-not $anySourceExists) {
+      Write-Host "    WARNING: persistent snapshot SKIPPED - no persistent source folders exist (sources under C:\KochengsdexData and the user profiles). Existing snapshot in the repository is left untouched." -ForegroundColor Yellow
+      return
+    }
+    # Seleksi berprioritas tier: penting (tier 1) selalu lebih dulu;
+    # di dalam tier urut terkecil->terbesar sampai batas total. File yang
+    # dilewati karena batas dilaporkan dengan nama + alasannya, terutama
+    # file penting — tidak ada yang dilewati diam-diam.
     $selected = @()
     $total = [long]0
-    $skipped = 0
-    foreach ($candidate in ($candidates | Sort-Object Length)) {
-      if ($candidate.Length -gt $PersistentFileMax) { $skipped++; continue }
-      if ($total + $candidate.Length -gt $PersistentMaxBytes) { $skipped++; continue }
+    $skippedCapImportant = New-Object System.Collections.Generic.List[string]
+    $skippedBigImportant = New-Object System.Collections.Generic.List[string]
+    $skippedCapOther = 0
+    $skippedCapOtherBytes = [long]0
+    $skippedBigOther = 0
+    $skippedSecret = 0
+    $ordered = @($candidates | Where-Object { $_.Important } | Sort-Object Length) + @($candidates | Where-Object { -not $_.Important } | Sort-Object Length)
+    foreach ($candidate in $ordered) {
+      $label = "$($candidate.Source)/$($candidate.Relative)"
+      if (-not $script:PersistentIncludeSecrets -and (Test-PersistentSecretFile ([IO.Path]::GetFileName($candidate.Relative)))) { $skippedSecret++; continue }
+      if ($candidate.Length -gt $PersistentFileMax) {
+        if ($candidate.Important) { $skippedBigImportant.Add($label) } else { $skippedBigOther++ }
+        continue
+      }
+      if ($total + $candidate.Length -gt $PersistentMaxBytes) {
+        if ($candidate.Important) { $skippedCapImportant.Add($label) } else { $skippedCapOther++; $skippedCapOtherBytes += $candidate.Length }
+        continue
+      }
       $selected += $candidate
       $total += $candidate.Length
     }
-    foreach ($source in (Get-PersistentSources)) {
-      $target = Join-Path $PersistentRoot $source.Name
-      if (Test-Path $target) { Remove-Item -Path $target -Recurse -Force -ErrorAction SilentlyContinue }
-    }
+    # Salin ke staging dulu. Kegagalan satu file (terkunci/path terlalu
+    # panjang/dll) dilaporkan per file dan snapshot lama TIDAK diubah —
+    # tidak ada klaim sukses palsu dan tidak ada data yang hilang.
+    $stagingRoot = Join-Path $RepoRoot ".persistent-staging-$PID"
+    $backupRoot = Join-Path $RepoRoot ".persistent-old-$PID"
+    if (Test-Path $stagingRoot) { Remove-Item -Path $stagingRoot -Recurse -Force -ErrorAction SilentlyContinue }
+    if (Test-Path $backupRoot) { Remove-Item -Path $backupRoot -Recurse -Force -ErrorAction SilentlyContinue }
+    New-Item -ItemType Directory -Path $stagingRoot -Force | Out-Null
+    $copyFailures = New-Object System.Collections.Generic.List[string]
     foreach ($item in $selected) {
-      $destination = Join-Path (Join-Path $PersistentRoot $item.Source) $item.Relative
+      $destination = Join-Path (Join-Path $stagingRoot $item.Source) $item.Relative
       $folder = Split-Path -Parent $destination
-      if (-not (Test-Path $folder)) { New-Item -ItemType Directory -Path $folder -Force | Out-Null }
-      Copy-Item -Path $item.FullName -Destination $destination -Force -ErrorAction SilentlyContinue
+      try {
+        if (-not (Test-Path $folder)) { New-Item -ItemType Directory -Path $folder -Force | Out-Null }
+        Copy-Item -LiteralPath $item.FullName -Destination $destination -Force -ErrorAction Stop
+      } catch {
+        $copyFailures.Add("$($item.Source)/$($item.Relative): $($_.Exception.Message)")
+      }
     }
-    Write-Ok "persistent snapshot: $($selected.Count) file(s), $([Math]::Round($total / 1MB, 2)) MB (limit $PersistentMaxMB MB, dilewati $skipped file karena batas ukuran)"
+    if ($copyFailures.Count -gt 0) {
+      Remove-Item -Path $stagingRoot -Recurse -Force -ErrorAction SilentlyContinue
+      Write-Host "    WARNING: persistent snapshot FAILED for $($copyFailures.Count) file(s); existing snapshot in the repository was left untouched. Failed files:" -ForegroundColor Yellow
+      foreach ($failure in ($copyFailures | Select-Object -First 20)) { Write-Host "      - $failure" -ForegroundColor Yellow }
+      if ($copyFailures.Count -gt 20) { Write-Host "      ... and $($copyFailures.Count - 20) more" -ForegroundColor Yellow }
+      return
+    }
+    # Swap atomik-ish: staging -> persistent-data, lama dibuang setelah sukses.
+    $swapped = $false
+    try {
+      if (Test-Path $PersistentRoot) { Move-Item -LiteralPath $PersistentRoot -Destination $backupRoot -Force -ErrorAction Stop }
+      Move-Item -LiteralPath $stagingRoot -Destination $PersistentRoot -Force -ErrorAction Stop
+      $swapped = $true
+      if (Test-Path $backupRoot) { Remove-Item -Path $backupRoot -Recurse -Force -ErrorAction SilentlyContinue }
+    } catch {
+      if (-not $swapped -and (Test-Path $backupRoot) -and -not (Test-Path $PersistentRoot)) {
+        Move-Item -LiteralPath $backupRoot -Destination $PersistentRoot -Force -ErrorAction SilentlyContinue
+      }
+      if (Test-Path $stagingRoot) { Remove-Item -Path $stagingRoot -Recurse -Force -ErrorAction SilentlyContinue }
+      Write-Host "    WARNING: persistent snapshot swap failed and was rolled back: $($_.Exception.Message)" -ForegroundColor Yellow
+      return
+    }
+    Write-Ok "persistent snapshot: $($selected.Count) file(s), $([Math]::Round($total / 1MB, 2)) MB (limit $PersistentMaxMB MB)"
+    if ($skippedSecret -gt 0) {
+      Write-Host "    persistent snapshot: $skippedSecret secret-like file(s) excluded (set only on private repositories via PERSISTENT_INCLUDE_SECRETS); panel storage remains their source of truth." -ForegroundColor Yellow
+    }
+    foreach ($label in $skippedBigImportant) {
+      Write-Host "    WARNING: important file NOT saved (larger than the $($PersistentFileMax / 1MB) MB per-file limit): $label" -ForegroundColor Yellow
+    }
+    foreach ($label in $skippedCapImportant) {
+      Write-Host "    WARNING: important file NOT saved (snapshot size limit $($PersistentMaxMB) MB reached): $label" -ForegroundColor Yellow
+    }
+    if ($skippedCapOther -gt 0 -or $skippedBigOther -gt 0) {
+      Write-Host "    WARNING: snapshot incomplete - skipped $skippedCapOther ordinary file(s) ($([Math]::Round($skippedCapOtherBytes / 1MB, 2)) MB) over the total limit and $skippedBigOther oversized file(s). Raise PERSISTENT_MAX_MB if these files matter." -ForegroundColor Yellow
+    }
     Set-Location $RepoRoot
     git add -- $PersistentDirName
     Push-RepoChanges "${BrandName}: persistent data snapshot"
     $script:PersistentFingerprint = Get-PersistentFingerprint
     $script:PersistentLastSync = Get-Date
   } catch {
-    Write-Skip "persistent snapshot failed and was skipped: $($_.Exception.Message)"
+    Write-Host "    WARNING: persistent snapshot failed and was skipped: $($_.Exception.Message)" -ForegroundColor Yellow
   }
 }
 
@@ -542,12 +667,14 @@ function Restore-PersistentData {
     if (-not (Test-Path $source.Path)) {
       New-Item -ItemType Directory -Path $source.Path -Force | Out-Null
     }
-    # Project bot (bila masih ada salinan legacy di repo) TIDAK direstore
-    # dari GitHub; Kocheng Runner mengunduhnya dari panel saat Deploy.
+    # State runtime bot di dalam bot-project (sesi/auth/db) ikut direstore
+    # dari snapshot; Kocheng Runner tetap mengunduh kode project terbaru
+    # dari panel saat Deploy dan mempertahankan state ini melewati deploy.
+    # Hanya direktori regenerable yang tidak pernah ikut snapshot.
     $extraArgs = @()
-    if ($source.Name -eq "kochengsdex-data") { $extraArgs = @("/XD", "bot-project") }
+    if ($source.Name -eq "kochengsdex-data") { $extraArgs = @("/XD", "node_modules", ".venv", "__pycache__", ".cache") }
     & robocopy.exe $saved $source.Path /E /R:1 /W:1 /NFL /NDL /NJH /NJS @extraArgs | Out-Null
-    $restored = Get-ChildItem -Path $saved -Recurse -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notlike "*\bot-project\*" }
+    $restored = Get-ChildItem -Path $saved -Recurse -File -Force -ErrorAction SilentlyContinue
     $script:PersistentRestoredFiles += @($restored).Count
     foreach ($file in $restored) { $script:PersistentRestoredBytes += [long]$file.Length }
     Write-Ok "restored $($source.Name): $(@($restored).Count) file(s)"

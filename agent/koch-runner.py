@@ -24,7 +24,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-AGENT_VERSION = "1.4.0"
+AGENT_VERSION = "1.5.0"
 NODE_ENTRY_CANDIDATES = ("index.js", "server.js", "app.js", "main.js", "bot.js")
 PYTHON_ENTRY_CANDIDATES = ("main.py", "app.py", "bot.py", "run.py")
 
@@ -155,6 +155,207 @@ def deps_manifest_hash(project_dir: Path, runtime: str) -> str:
         if path.is_file():
             digest.update(path.read_bytes())
     return digest.hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Progres instalasi dependency yang NYATA (bukan animasi/persentase palsu).
+#
+# npm/pip yang berjalan di pipe tidak men-stream daftar paket per paket,
+# jadi progres diukur dari filesystem: jumlah paket top-level yang sudah
+# terpasang dibandingkan total paket dari lockfile/manifest. Persentase
+# hanya dihitung bila total diketahui; selain itu UI menampilkan jumlah
+# paket terpasang tanpa persen dan ETA null ("Estimasi belum tersedia").
+# ---------------------------------------------------------------------------
+
+def _lockfile_total_packages(project_dir: Path, runtime: str) -> tuple[int | None, str | None]:
+    """Total paket dari lockfile/manifest; (None, None) bila tak diketahui."""
+    if runtime == "node":
+        lock = project_dir / "package-lock.json"
+        if not lock.is_file():
+            lock = project_dir / "npm-shrinkwrap.json"
+        if lock.is_file():
+            try:
+                data = json.loads(lock.read_text(encoding="utf-8", errors="ignore"))
+                packages = data.get("packages") or {}
+                names: set[str] = set()
+                for key in packages:
+                    if not key:
+                        continue
+                    tail = key.rsplit("node_modules/", 1)[-1].strip("/")
+                    if tail:
+                        names.add(tail)
+                if names:
+                    return len(names), "package-lock.json"
+            except (ValueError, OSError):
+                pass
+        yarn = project_dir / "yarn.lock"
+        if yarn.is_file():
+            try:
+                count = 0
+                for line in yarn.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if line and not line[0].isspace() and line.rstrip().endswith(":"):
+                        count += 1
+                if count:
+                    return count, "yarn.lock"
+            except OSError:
+                pass
+        pkg = project_dir / "package.json"
+        if pkg.is_file():
+            try:
+                data = json.loads(pkg.read_text(encoding="utf-8", errors="ignore"))
+                direct = set(data.get("dependencies") or {}) | set(data.get("devDependencies") or {})
+                if direct:
+                    return len(direct), "package.json (dependency langsung)"
+            except (ValueError, OSError):
+                pass
+        return None, None
+    # Python
+    req = project_dir / "requirements.txt"
+    if req.is_file():
+        try:
+            count = 0
+            for raw in req.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = raw.strip()
+                if line and not line.startswith("#") and not line.startswith("-"):
+                    count += 1
+            if count:
+                return count, "requirements.txt"
+        except OSError:
+            pass
+        return None, None
+    pyproject = project_dir / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            import tomllib
+
+            data = tomllib.loads(pyproject.read_text(encoding="utf-8", errors="ignore"))
+            deps = ((data.get("project") or {}).get("dependencies")) or []
+            extra = 0
+            for group in ((data.get("project") or {}).get("optional-dependencies") or {}).values():
+                extra += len(group or [])
+            total = len(deps) + extra
+            if total:
+                return total, "pyproject.toml"
+        except Exception:
+            pass
+    return None, None
+
+
+_REGENERABLE_DIRS = {"node_modules", ".venv", "__pycache__", ".cache"}
+
+# Direktori/file state runtime bot yang dihasilkan aplikasi saat berjalan
+# (bukan bagian dari project di File Manager) dan harus dipertahankan
+# melewati deploy: sesi WhatsApp/Baileys, auth state, database lokal.
+_RUNTIME_STATE_DIRS = {
+    ".wwebjs_auth",
+    ".wwebjs_store",
+    "auth_info",
+    "auth_info_baileys",
+    "session",
+    "sessions",
+    ".session",
+    ".sessions",
+}
+_RUNTIME_STATE_SUFFIXES = (".db", ".sqlite", ".sqlite3")
+
+
+def _is_runtime_state_path(rel_posix: str) -> bool:
+    parts = [p for p in rel_posix.replace("\\", "/").split("/") if p and p != "."]
+    if not parts or any(p.lower() in _REGENERABLE_DIRS for p in parts):
+        return False
+    if any(p.lower() in _RUNTIME_STATE_DIRS for p in parts):
+        return True
+    return parts[-1].lower().endswith(_RUNTIME_STATE_SUFFIXES)
+
+
+def _installed_package_names(project_dir: Path, runtime: str) -> set[str]:
+    """Nama paket top-level yang sudah terpasang di disk (snapshot nyata)."""
+    names: set[str] = set()
+    if runtime == "node":
+        root = project_dir / "node_modules"
+        if not root.is_dir():
+            return names
+        try:
+            entries = list(root.iterdir())
+        except OSError:
+            return names
+        for entry in entries:
+            if entry.name in {".bin", ".package-lock.json"}:
+                continue
+            if entry.is_dir() and entry.name.startswith("@"):
+                try:
+                    for sub in entry.iterdir():
+                        if sub.is_dir():
+                            names.add(f"{entry.name}/{sub.name}")
+                except OSError:
+                    continue
+            elif entry.is_dir():
+                names.add(entry.name)
+        return names
+    # Python: venv site-packages (Windows: Lib, POSIX: lib/pythonX.Y)
+    candidates = [
+        project_dir / ".venv" / "Lib" / "site-packages",
+        project_dir / ".venv" / "lib",
+    ]
+    site_packages: Path | None = None
+    for candidate in candidates[:1]:
+        if candidate.is_dir():
+            site_packages = candidate
+            break
+    if site_packages is None and candidates[1].is_dir():
+        for child in candidates[1].iterdir():
+            if child.is_dir() and (child / "site-packages").is_dir():
+                site_packages = child / "site-packages"
+                break
+    if site_packages is None:
+        return names
+    try:
+        entries = list(site_packages.iterdir())
+    except OSError:
+        return names
+    for entry in entries:
+        if entry.name in {"__pycache__", "_distutils_hack"}:
+            continue
+        if entry.name.endswith(".dist-info"):
+            names.add(entry.name[: -len(".dist-info")].rsplit("-", 1)[0])
+        elif entry.is_dir():
+            names.add(entry.name)
+        elif entry.suffix == ".pth":
+            continue
+    return names
+
+
+def deps_progress_payload(
+    runtime: str,
+    done: int,
+    total: int | None,
+    current_package: str | None,
+    elapsed_s: float,
+    status: str,
+) -> dict:
+    """Payload progres jujur: persen hanya dari total nyata; cap 99 saat
+    masih memasang (100% hanya dari status akhir sukses). ETA hanya dari
+    laju aktual (elapsed/done × sisa), None bila belum bisa dihitung."""
+    eta_s: float | None = None
+    if status == "installing":
+        if total is not None and done > 0 and total > done and elapsed_s > 0:
+            eta_s = round(elapsed_s / done * (total - done))
+        percent = None if total is None else min(99, int(done * 100 / total)) if total else None
+    elif status == "success":
+        percent = 100
+        eta_s = 0
+    else:  # failed: persen nyata dari paket di disk, tapi tidak pernah 100
+        percent = None if total is None else min(99, int(done * 100 / total)) if total else None
+    return {
+        "runtime": runtime,
+        "status": status,
+        "done_packages": int(done),
+        "total_packages": total,
+        "percent": percent,
+        "current_package": current_package,
+        "elapsed_s": int(elapsed_s),
+        "eta_s": eta_s,
+    }
 
 
 class PanelClient:
@@ -390,7 +591,7 @@ class KochRunner:
             self._shutdown.wait(3)
 
     # -- subprocess helpers --------------------------------------------------
-    def _run_stream(self, cmd: list[str], cwd: Path, timeout: float = 900) -> int:
+    def _run_stream(self, cmd: list[str], cwd: Path, timeout: float = 900, on_proc=None) -> int:
         """Jalankan perintah dengan output streaming DAN deadline nyata.
 
         Deadline tidak boleh hanya diperiksa saat ada baris output: proses
@@ -411,6 +612,11 @@ class KochRunner:
             errors="replace",
             bufsize=1,
         )
+        if on_proc is not None:
+            try:
+                on_proc(proc)
+            except Exception:
+                pass
         lines: _queue.Queue[str | None] = _queue.Queue()
 
         def _reader() -> None:
@@ -595,6 +801,10 @@ class KochRunner:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     shutil.move(str(carried), str(target))
                     preserved.append(str(rel_base / dirname).replace("\\", "/"))
+        self._preserve_runtime_state(
+            staging,
+            {str(entry.get("path") or "").replace("\\", "/") for entry in files},
+        )
         if self.project_dir.exists():
             shutil.rmtree(self.project_dir)
         os.replace(staging, self.project_dir)
@@ -603,6 +813,40 @@ class KochRunner:
         self.emit(
             f"Project tersinkron dari panel ({len(files)} file terverifikasi) dalam {time.monotonic() - started:.1f} detik."
         )
+
+    def _preserve_runtime_state(self, staging: Path, manifest_paths: set[str]) -> list[str]:
+        """Pertahankan state runtime bot dari project lama ke staging baru.
+
+        File yang ada di manifest panel selalu menang (versi File Manager
+        yang dipakai). State yang hanya ada di disk VM — sesi WhatsApp,
+        auth, database — dibawa agar deploy tidak menghapus login bot.
+        File project biasa yang sudah dihapus dari File Manager TIDAK
+        ikut dibawa. Mengembalikan daftar path relatif yang dipertahankan.
+        """
+        preserved: list[str] = []
+        if not self.project_dir.is_dir():
+            return preserved
+        for root, dirs, filenames in os.walk(self.project_dir):
+            dirs[:] = [d for d in dirs if d.lower() not in _REGENERABLE_DIRS]
+            for name in filenames:
+                source = Path(root) / name
+                rel = source.relative_to(self.project_dir).as_posix()
+                if rel in manifest_paths or not _is_runtime_state_path(rel):
+                    continue
+                target = staging.joinpath(*rel.split("/"))
+                if target.exists():
+                    continue
+                try:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(source), str(target))
+                    preserved.append(rel)
+                except OSError as exc:
+                    self.emit(f"State runtime {rel} gagal dipertahankan saat deploy: {exc}", "stderr")
+        if preserved:
+            shown = ", ".join(preserved[:10])
+            extra = f" (+{len(preserved) - 10} lainnya)" if len(preserved) > 10 else ""
+            self.emit(f"State runtime bot dipertahankan melewati deploy ({len(preserved)} file): {shown}{extra}")
+        return preserved
 
     def _deps_state_file(self, runtime: str, base: Path | None = None) -> Path:
         base = base or self.project_dir
@@ -635,6 +879,89 @@ class KochRunner:
 
     def _pm_executable(self, pm: str) -> str | None:
         return self._which(pm) or self._which(pm + ".cmd")
+
+    def _emit_deps_progress(self, payload: dict) -> None:
+        self.emit("[DEPS-PROGRESS] " + json.dumps(payload), "system")
+
+    def _run_install_with_progress(self, cmd: list[str], base: Path, runtime: str) -> int:
+        """Jalankan installer sambil men-stream progres nyata ke panel.
+
+        Total paket berasal dari lockfile/manifest; jumlah terpasang
+        dihitung dari filesystem (node_modules / site-packages) oleh
+        watcher thread selama installer berjalan. Payload dikirim sebagai
+        baris sistem `[DEPS-PROGRESS] {...}` (maks 1×/1.5 dtk, hanya saat
+        berubah atau tiap ≥3 dtk) sehingga console web bisa merender
+        progress bar tanpa mengarang angka. Baris ini tidak pernah
+        menyatakan 100% saat instalasi masih berjalan/gagal.
+        """
+        total, total_kind = _lockfile_total_packages(base, runtime)
+        if total is not None:
+            self.emit(f"Total paket terdeteksi dari {total_kind}: {total} paket.")
+        else:
+            self.emit("Total paket tidak diketahui dari lockfile/manifest; progres ditampilkan dari jumlah paket terpasang tanpa persentase.")
+        initial = _installed_package_names(base, runtime)
+        started = time.monotonic()
+        self._emit_deps_progress(
+            deps_progress_payload(runtime, len(initial), total, None, 0, "installing")
+        )
+        holder: dict[str, subprocess.Popen] = {}
+
+        def _on_proc(proc: subprocess.Popen) -> None:
+            holder["proc"] = proc
+
+        def _watch() -> None:
+            seen = set(initial)
+            last_current: str | None = None
+            last_done = len(initial)
+            last_emit = time.monotonic()
+            while not self._shutdown.is_set():
+                proc = holder.get("proc")
+                if proc is not None and proc.poll() is not None:
+                    break
+                names = _installed_package_names(base, runtime)
+                new_names = sorted(names - seen)
+                if new_names:
+                    last_current = new_names[-1]
+                    seen |= names
+                done = len(names)
+                now = time.monotonic()
+                if done != last_done or now - last_emit >= 3:
+                    self._emit_deps_progress(
+                        deps_progress_payload(
+                            runtime, done, total, last_current, now - started, "installing"
+                        )
+                    )
+                    last_done = done
+                    last_emit = now
+                if self._shutdown.wait(1.5):
+                    break
+
+        watcher = threading.Thread(target=_watch, daemon=True)
+        watcher.start()
+        code: int | None = None
+        failure: BaseException | None = None
+        try:
+            code = self._run_stream(cmd, base, on_proc=_on_proc)
+        except BaseException as exc:  # timeout dll: tetap laporkan gagal
+            failure = exc
+        watcher.join(timeout=6)
+        elapsed = time.monotonic() - started
+        final_names = _installed_package_names(base, runtime)
+        status = "success" if (failure is None and code == 0) else "failed"
+        self._emit_deps_progress(
+            deps_progress_payload(
+                runtime,
+                len(final_names),
+                total,
+                sorted(final_names)[-1] if final_names else None,
+                elapsed,
+                status,
+            )
+        )
+        if failure is not None:
+            raise failure
+        assert code is not None
+        return int(code)
 
     def ensure_deps(self, runtime: str, base_dir: Path | None = None) -> None:
         """Instal dependency hanya bila belum tersedia / manifest berubah."""
@@ -670,7 +997,7 @@ class KochRunner:
                 cmd = [pm_exe, "install"]
                 label = "npm install"
             self.emit(f"Menginstal dependency menggunakan {label}...")
-            code = self._run_stream(cmd, base)
+            code = self._run_install_with_progress(cmd, base, "node")
             if code != 0:
                 raise RuntimeError(f"{label} gagal dengan exit code {code}.")
             self._write_deps_state("node", base)
@@ -715,7 +1042,7 @@ class KochRunner:
             cmd = [str(venv_python), "-m", "pip", "install", "."]
             label = "pip install . (pyproject.toml)"
         self.emit(f"Menginstal dependency menggunakan {label}...")
-        code = self._run_stream(cmd, base)
+        code = self._run_install_with_progress(cmd, base, "python")
         if code != 0:
             raise RuntimeError(f"{label} gagal dengan exit code {code}.")
         self._write_deps_state("python", base)
