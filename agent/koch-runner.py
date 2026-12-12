@@ -27,7 +27,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-AGENT_VERSION = "1.11.0"
+AGENT_VERSION = "1.11.1"
 NODE_ENTRY_CANDIDATES = ("index.js", "server.js", "app.js", "main.js", "bot.js")
 PYTHON_ENTRY_CANDIDATES = ("main.py", "app.py", "bot.py", "run.py")
 
@@ -187,6 +187,21 @@ def parse_env_prefixed_command(script: str) -> tuple[dict[str, str], list[str]] 
     if not env and not used_cross_env:
         return None
     return env, rest
+
+
+def _building_wheel_target(lines: list[str]) -> str | None:
+    """Nama package yang sedang dibangun pip dari source (baris terakhir).
+
+    Pada kegagalan build, pip mencetak "Building wheel for <nama> ..."
+    sebelum error compiler; nama itulah penyebab sebenarnya — sering
+    package turunan dari package yang diminta langsung.
+    """
+    target: str | None = None
+    for raw in lines:
+        match = re.match(r"Building wheel for (\S+)", str(raw).strip())
+        if match:
+            target = match.group(1)
+    return target
 
 
 def parse_requirement_line(line: str) -> tuple[str, str] | None:
@@ -660,9 +675,12 @@ def summarize_install_failure(lines: list[str]) -> str:
             germane.append(line)
     if not germane:
         # pip (Python): kegagalan fatal diawali "ERROR:" / berisi traceback akhir.
+        # Baris "Building wheel for X" ikut diambil agar kegagalan build
+        # package TURUNAN (mis. aiohttp dari aiogram 2.x) teratribusi ke
+        # package yang benar-benar dikompilasi, bukan package langsungnya.
         for raw in lines:
             line = str(raw).strip()
-            if line.startswith("ERROR:") or "error:" in line.lower():
+            if line.startswith("ERROR:") or "error:" in line.lower() or line.startswith("Building wheel for"):
                 germane.append(line)
     picked: list[str] = []
     for prefix in ("npm error code", "npm error path", "npm error command"):
@@ -2605,7 +2623,17 @@ class KochRunner:
                     continue
                 if pkg_code != 0:
                     summary = summarize_install_failure(self._output_tail)
-                    degraded[dist_name or raw_spec] = f"{label_pkg}: {summary}"
+                    building = _building_wheel_target(self._output_tail)
+                    if building and building.lower() not in label_pkg.lower():
+                        pyver = self._python_version_of(venv_python) or "?"
+                        degraded[dist_name or raw_spec] = (
+                            f"{label_pkg}: gagal membangun {building} dari source: {summary} "
+                            f"(wheel untuk Python {pyver}/Windows x64 tidak tersedia pada constraint saat ini; "
+                            f"contoh: aiohttp 3.8.x dari aiogram 2.x tidak punya wheel cp312, "
+                            f"sedangkan aiogram 3.x memakai aiohttp>=3.9 yang punya wheel)"
+                        )
+                    else:
+                        degraded[dist_name or raw_spec] = f"{label_pkg}: {summary}"
                     self.emit(f"Package {label_pkg} gagal dipasang (exit {pkg_code}); ditandai terdegradasi.", "stderr")
             validation_error, load_warnings = self._validate_python_deps(
                 venv_python, [name for name, _raw in req_specs], degraded
