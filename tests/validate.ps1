@@ -90,6 +90,18 @@ if (-not (Test-Path $setupPath)) {
   Assert-True (-not ($setupText -match "PERSISTENT_INCLUDE_SECRETS")) "setup.ps1 no longer filters secrets into Git"
   Assert-True (-not ($setupText.Contains('git add -- $PersistentDirName'))) "setup.ps1 never commits persistent-data to Git"
 
+  # Monitoring sesi tidak boleh mati karena race filesystem saat instalasi
+  # berjalan (insiden produksi: Get-ChildItem rekursif di fingerprint).
+  foreach ($required in @(
+    "Get-PersistentFilesResilient",
+    "PersistentFingerprintGood",
+    "Request-DepInstallGrace",
+    "/api/agent3/deps/grace",
+    "WaitForExit(30000)"
+  )) {
+    Assert-True ($setupText.Contains($required)) "session monitoring keeps the resilient '$required' step"
+  }
+
   # Public VPS Gateway (FRPC) checks: mode is explicit, frpc download is
   # checksum-pinned, tunnel readiness is verified before publishing, and
   # gateway tokens are never echoed to the log.

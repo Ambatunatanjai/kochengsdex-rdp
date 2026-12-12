@@ -1,5 +1,24 @@
 # Changelog
 
+## v3.2.0 - Dependency install resilience
+
+- Fixed a session-killing failure in setup.ps1: recursive `Get-ChildItem`
+  in the persistent-change fingerprint could terminate the whole desktop
+  session when files changed underneath it during an install. The
+  fingerprint now walks with per-directory guards, skips regenerable
+  folders (node_modules/.venv) during the walk, and never aborts the
+  session on error.
+- Dependency installs in Koch Runner now honor shutdown (terminating the
+  package-manager process tree and reporting `interrupted`), use a
+  1800-second timeout, are locked against concurrent installs, and count
+  packages on the same top-level basis as the npm lockfile so progress
+  no longer shows done == total while still linking.
+- When a session is about to expire during an active install, setup.ps1
+  requests a bounded panel grace extension (max 15 minutes per install)
+  instead of killing the install mid-write.
+- Koch Runner graceful shutdown now waits for the command worker to
+  report its final status before exiting.
+
 ## v3.1.0 - Panel persistent storage
 
 - Persistent RDP data is now stored as one zip archive in Kochengsdex panel

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -24,7 +25,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-AGENT_VERSION = "1.5.0"
+AGENT_VERSION = "1.6.0"
 NODE_ENTRY_CANDIDATES = ("index.js", "server.js", "app.js", "main.js", "bot.js")
 PYTHON_ENTRY_CANDIDATES = ("main.py", "app.py", "bot.py", "run.py")
 
@@ -177,12 +178,18 @@ def _lockfile_total_packages(project_dir: Path, runtime: str) -> tuple[int | Non
             try:
                 data = json.loads(lock.read_text(encoding="utf-8", errors="ignore"))
                 packages = data.get("packages") or {}
+                # Total harus memakai basis yang SAMA dengan penghitung
+                # terpasang (_installed_package_names: paket top-level di
+                # node_modules). Menghitung semua kunci unik termasuk
+                # nested membuat 'done == total' tercapai jauh sebelum
+                # npm selesai (linking/bin/audit masih berjalan) — pola
+                # persis screenshot "1475/1475 tetapi masih memasang".
                 names: set[str] = set()
                 for key in packages:
-                    if not key:
+                    if not key or not key.startswith("node_modules/"):
                         continue
-                    tail = key.rsplit("node_modules/", 1)[-1].strip("/")
-                    if tail:
+                    tail = key[len("node_modules/"):].strip("/")
+                    if tail and "/node_modules/" not in tail:
                         names.add(tail)
                 if names:
                     return len(names), "package-lock.json"
@@ -191,23 +198,23 @@ def _lockfile_total_packages(project_dir: Path, runtime: str) -> tuple[int | Non
         yarn = project_dir / "yarn.lock"
         if yarn.is_file():
             try:
-                count = 0
+                names = set()
                 for line in yarn.read_text(encoding="utf-8", errors="ignore").splitlines():
-                    if line and not line[0].isspace() and line.rstrip().endswith(":"):
-                        count += 1
-                if count:
-                    return count, "yarn.lock"
+                    if not line or line[0].isspace() or not line.rstrip().endswith(":"):
+                        continue
+                    header = line.rstrip().rstrip(":").strip().strip('"')
+                    at = header.find("@", 1)
+                    name = header[:at].strip() if at > 0 else ""
+                    if name:
+                        names.add(name)
+                if names:
+                    return len(names), "yarn.lock"
             except OSError:
                 pass
-        pkg = project_dir / "package.json"
-        if pkg.is_file():
-            try:
-                data = json.loads(pkg.read_text(encoding="utf-8", errors="ignore"))
-                direct = set(data.get("dependencies") or {}) | set(data.get("devDependencies") or {})
-                if direct:
-                    return len(direct), "package.json (dependency langsung)"
-            except (ValueError, OSError):
-                pass
+        # pnpm-lock.yaml dan package.json langsung tidak mempunyai basis
+        # hitung top-level yang dapat dibandingkan secara jujur dengan
+        # isi node_modules (package.json hanya dependency langsung);
+        # total tidak diketahui lebih baik daripada angka yang menyesatkan.
         return None, None
     # Python
     req = project_dir / "requirements.txt"
@@ -325,6 +332,55 @@ def _installed_package_names(project_dir: Path, runtime: str) -> set[str]:
     return names
 
 
+def _normalize_dist_name(name: str) -> str:
+    return name.strip().lower().replace("_", "-").replace(".", "-")
+
+
+def _expected_package_names(project_dir: Path, runtime: str) -> set[str] | None:
+    """Nama paket yang diharapkan (basis hitung Python yang sebanding)."""
+    names: set[str] = set()
+    if runtime != "python":
+        return None
+    req = project_dir / "requirements.txt"
+    if req.is_file():
+        try:
+            for raw in req.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#") or line.startswith("-"):
+                    continue
+                head = re.split(r"[\[<>=!~; \t]", line, maxsplit=1)[0]
+                if head:
+                    names.add(_normalize_dist_name(head))
+        except OSError:
+            pass
+        return names or None
+    pyproject = project_dir / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            import tomllib
+
+            data = tomllib.loads(pyproject.read_text(encoding="utf-8", errors="ignore"))
+            deps = list(((data.get("project") or {}).get("dependencies")) or [])
+            for group in ((data.get("project") or {}).get("optional-dependencies") or {}).values():
+                deps += list(group or [])
+            for dep in deps:
+                head = re.split(r"[\[<>=!~; \t]", str(dep), maxsplit=1)[0]
+                if head:
+                    names.add(_normalize_dist_name(head))
+        except Exception:
+            pass
+        return names or None
+    return None
+
+
+def _done_package_count(base: Path, runtime: str, expected: set[str] | None) -> int:
+    installed = _installed_package_names(base, runtime)
+    if expected:
+        normalized = {_normalize_dist_name(n) for n in installed}
+        return len(expected & normalized)
+    return len(installed)
+
+
 def deps_progress_payload(
     runtime: str,
     done: int,
@@ -332,11 +388,17 @@ def deps_progress_payload(
     current_package: str | None,
     elapsed_s: float,
     status: str,
+    exit_code: int | None = None,
+    error: str | None = None,
 ) -> dict:
     """Payload progres jujur: persen hanya dari total nyata; cap 99 saat
     masih memasang (100% hanya dari status akhir sukses). ETA hanya dari
-    laju aktual (elapsed/done × sisa), None bila belum bisa dihitung."""
+    laju aktual (elapsed/done × sisa), None bila belum bisa dihitung.
+    Status 'interrupted' berarti proses berhenti sebelum package manager
+    selesai (shutdown/sesi berakhir) — tidak pernah dilaporkan sukses."""
     eta_s: float | None = None
+    if total is not None and done > total:
+        done = total
     if status == "installing":
         if total is not None and done > 0 and total > done and elapsed_s > 0:
             eta_s = round(elapsed_s / done * (total - done))
@@ -344,7 +406,7 @@ def deps_progress_payload(
     elif status == "success":
         percent = 100
         eta_s = 0
-    else:  # failed: persen nyata dari paket di disk, tapi tidak pernah 100
+    else:  # failed/interrupted: persen nyata dari paket di disk, tidak pernah 100
         percent = None if total is None else min(99, int(done * 100 / total)) if total else None
     return {
         "runtime": runtime,
@@ -355,6 +417,8 @@ def deps_progress_payload(
         "current_package": current_package,
         "elapsed_s": int(elapsed_s),
         "eta_s": eta_s,
+        "exit_code": exit_code,
+        "error": (str(error)[:500] if error else None),
     }
 
 
@@ -488,6 +552,7 @@ class KochRunner:
         self._log_lock = threading.Lock()
         self._log_queue: list[dict] = []
         self._shutdown = threading.Event()
+        self._install_lock = threading.Lock()
         self._bot_lock = threading.Lock()
         self._bot_proc: subprocess.Popen | None = None
         self._bot_status = "offline"
@@ -632,6 +697,13 @@ class KochRunner:
         threading.Thread(target=_reader, daemon=True).start()
         deadline = time.monotonic() + timeout
         while True:
+            if self._shutdown.is_set():
+                # Sesi berakhir/shutdown di tengah proses anak: jangan
+                # biarkan anak yatim dan jangan laporkan seolah selesai.
+                # Matikan pohon proses, lalu laporkan interrupted; status
+                # akhir ditulis pemanggil dari exception ini.
+                self._terminate_proc_tree(proc)
+                raise InterruptedError(f"Proses dihentikan karena sesi berakhir/shutdown: {' '.join(map(str, cmd[:2]))}")
             if time.monotonic() > deadline:
                 try:
                     proc.kill()
@@ -657,6 +729,33 @@ class KochRunner:
                 break
             self.emit(item.rstrip("\n"), "stdout")
         return proc.wait(timeout=30)
+
+    @staticmethod
+    def _terminate_proc_tree(proc: subprocess.Popen) -> None:
+        """Matikan proses anak beserta pohonnya (npm/pip di Windows)."""
+        try:
+            if proc.poll() is not None:
+                return
+        except Exception:
+            return
+        if sys.platform.startswith("win"):
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                    capture_output=True,
+                    timeout=15,
+                )
+            except Exception:
+                pass
+        try:
+            if proc.poll() is None:
+                proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=10)
+        except Exception:
+            pass
 
     def _which(self, name: str) -> str | None:
         found = shutil.which(name)
@@ -882,19 +981,60 @@ class KochRunner:
 
     def _emit_deps_progress(self, payload: dict) -> None:
         self.emit("[DEPS-PROGRESS] " + json.dumps(payload), "system")
+        # Status lokal untuk setup.ps1: dipakai memutuskan grace period
+        # sesi saat masa aktif habis di tengah instalasi. Best-effort.
+        try:
+            config_dir = Path(self.config.get("config_dir") or ".")
+            status_path = config_dir / "deps-status.json"
+            local = dict(payload)
+            local["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            tmp = status_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(local), encoding="utf-8")
+            tmp.replace(status_path)
+        except Exception:
+            pass
 
-    def _run_install_with_progress(self, cmd: list[str], base: Path, runtime: str) -> int:
+    def _newest_package_name(self, base: Path, runtime: str, new_names: list[str]) -> str | None:
+        """Paket yang paling baru muncul di disk (mtime direktori terbesar).
+
+        Menggantikan tebakan alfabetis lama yang menampilkan nama tak
+        relevan (mis. 'nakano') sebagai paket yang sedang dipasang.
+        """
+        best: str | None = None
+        best_mtime = -1.0
+        for name in new_names:
+            try:
+                if runtime == "node":
+                    candidate = base / "node_modules" / Path(*name.split("/"))
+                else:
+                    candidate = base / ".venv" / "Lib" / "site-packages" / name
+                mtime = candidate.stat().st_mtime if candidate.exists() else 0.0
+            except OSError:
+                mtime = 0.0
+            if mtime > best_mtime:
+                best_mtime = mtime
+                best = name
+        return best
+
+    def _run_install_with_progress(
+        self, cmd: list[str], base: Path, runtime: str, timeout: float = 1800
+    ) -> int:
         """Jalankan installer sambil men-stream progres nyata ke panel.
 
-        Total paket berasal dari lockfile/manifest; jumlah terpasang
-        dihitung dari filesystem (node_modules / site-packages) oleh
-        watcher thread selama installer berjalan. Payload dikirim sebagai
-        baris sistem `[DEPS-PROGRESS] {...}` (maks 1×/1.5 dtk, hanya saat
-        berubah atau tiap ≥3 dtk) sehingga console web bisa merender
-        progress bar tanpa mengarang angka. Baris ini tidak pernah
-        menyatakan 100% saat instalasi masih berjalan/gagal.
+        Total paket berasal dari lockfile pada basis hitung top-level;
+        jumlah terpasang dihitung dari filesystem (node_modules /
+        site-packages) oleh watcher thread selama installer berjalan.
+        Payload dikirim sebagai baris sistem `[DEPS-PROGRESS] {...}`
+        (maks 1×/1.5 dtk, hanya saat berubah atau tiap ≥3 dtk) sehingga
+        console web bisa merender progress bar tanpa mengarang angka.
+        Status akhir HANYA 'success' bila package manager keluar dengan
+        exit code 0 tanpa exception; timeout/interupsi menghasilkan
+        'failed'/'interrupted' dengan exit_code dan error yang jelas.
+        Timeout default 1800 detik: instalasi besar (ribuan paket) pada
+        runner dingin dapat melewati batas lama 900 detik.
         """
         total, total_kind = _lockfile_total_packages(base, runtime)
+        expected = _expected_package_names(base, runtime)
         if total is not None:
             self.emit(f"Total paket terdeteksi dari {total_kind}: {total} paket.")
         else:
@@ -902,7 +1042,7 @@ class KochRunner:
         initial = _installed_package_names(base, runtime)
         started = time.monotonic()
         self._emit_deps_progress(
-            deps_progress_payload(runtime, len(initial), total, None, 0, "installing")
+            deps_progress_payload(runtime, _done_package_count(base, runtime, expected), total, None, 0, "installing")
         )
         holder: dict[str, subprocess.Popen] = {}
 
@@ -912,7 +1052,7 @@ class KochRunner:
         def _watch() -> None:
             seen = set(initial)
             last_current: str | None = None
-            last_done = len(initial)
+            last_done = _done_package_count(base, runtime, expected)
             last_emit = time.monotonic()
             while not self._shutdown.is_set():
                 proc = holder.get("proc")
@@ -921,14 +1061,15 @@ class KochRunner:
                 names = _installed_package_names(base, runtime)
                 new_names = sorted(names - seen)
                 if new_names:
-                    last_current = new_names[-1]
+                    last_current = self._newest_package_name(base, runtime, new_names)
                     seen |= names
-                done = len(names)
+                done = _done_package_count(base, runtime, expected)
                 now = time.monotonic()
                 if done != last_done or now - last_emit >= 3:
+                    current = None if (total is not None and done >= total) else last_current
                     self._emit_deps_progress(
                         deps_progress_payload(
-                            runtime, done, total, last_current, now - started, "installing"
+                            runtime, done, total, current, now - started, "installing"
                         )
                     )
                     last_done = done
@@ -941,21 +1082,33 @@ class KochRunner:
         code: int | None = None
         failure: BaseException | None = None
         try:
-            code = self._run_stream(cmd, base, on_proc=_on_proc)
-        except BaseException as exc:  # timeout dll: tetap laporkan gagal
+            code = self._run_stream(cmd, base, timeout=timeout, on_proc=_on_proc)
+        except BaseException as exc:  # timeout/interrupted dll: tetap laporkan akhir yang jujur
             failure = exc
         watcher.join(timeout=6)
         elapsed = time.monotonic() - started
-        final_names = _installed_package_names(base, runtime)
-        status = "success" if (failure is None and code == 0) else "failed"
+        final_done = _done_package_count(base, runtime, expected)
+        if isinstance(failure, InterruptedError):
+            status = "interrupted"
+        elif failure is None and code == 0:
+            status = "success"
+        else:
+            status = "failed"
+        final_current = None
+        if status == "installing":
+            final_current = None
+        elif status == "success":
+            final_current = self._newest_package_name(base, runtime, sorted(_installed_package_names(base, runtime) - initial) or [])
         self._emit_deps_progress(
             deps_progress_payload(
                 runtime,
-                len(final_names),
+                final_done,
                 total,
-                sorted(final_names)[-1] if final_names else None,
+                final_current,
                 elapsed,
                 status,
+                exit_code=int(code) if code is not None else None,
+                error=str(failure) if failure is not None else None,
             )
         )
         if failure is not None:
@@ -964,7 +1117,19 @@ class KochRunner:
         return int(code)
 
     def ensure_deps(self, runtime: str, base_dir: Path | None = None) -> None:
-        """Instal dependency hanya bila belum tersedia / manifest berubah."""
+        """Instal dependency hanya bila belum tersedia / manifest berubah.
+
+        Satu instalasi pada satu waktu per proses Runner: command worker
+        dan jalur auto-start tidak boleh menulis node_modules bersamaan.
+        """
+        if not self._install_lock.acquire(blocking=False):
+            raise RuntimeError("Instalasi dependency sudah berjalan untuk project ini; tunggu selesai lalu coba lagi.")
+        try:
+            self._ensure_deps_inner(runtime, base_dir)
+        finally:
+            self._install_lock.release()
+
+    def _ensure_deps_inner(self, runtime: str, base_dir: Path | None = None) -> None:
         base = base_dir or self.project_dir
         self.emit("Memeriksa dependency...")
         if runtime == "node":
@@ -1319,6 +1484,7 @@ class KochRunner:
             if self.stop_file.is_file():
                 self._exit_reason = "stop file dari setup sesi"
                 self.emit("Stop file detected; shutting down.")
+                self._shutdown.set()
                 break
             if self._command_busy():
                 # Jangan ambil command baru (panel menandainya delivered
@@ -1340,6 +1506,7 @@ class KochRunner:
                 self._exit_reason = "token agent ditolak panel (401)"
                 self._auth_fatal = True
                 self.emit("Token agent ditolak panel (401); agent berhenti.")
+                self._shutdown.set()
                 break
             config = result.get("config") or config
             commands = result.get("commands") or []
@@ -1368,6 +1535,15 @@ class KochRunner:
             self._shutdown.wait(3)
         self.emit(f"Kocheng Runner berhenti: {self._exit_reason}.")
         self.stop_bot()
+        # Beri worker perintah berjalan kesempatan menutup diri secara
+        # teratur: _run_stream yang melihat _shutdown akan mematikan
+        # proses anak dan _run_install_with_progress mengirim payload
+        # 'interrupted' terakhir sebelum proses ini keluar. Tanpa join
+        # ini, thread daemon terpotong di tengah tulis node_modules dan
+        # panel tidak pernah menerima status akhir.
+        thread = self._command_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=25)
         self._flush_events()
         # Kode 3 = auth fatal (token ditolak): supervisor menahan restart
         # jauh lebih lama daripada crash biasa agar tidak berputar cepat.

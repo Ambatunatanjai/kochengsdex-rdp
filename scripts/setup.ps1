@@ -70,6 +70,7 @@ $PersistentPanelUrl    = ([string]$env:BOT_AGENT_URL).Trim().TrimEnd("/")
 $PersistentAgentToken  = ([string]$env:BOT_AGENT_TOKEN).Trim()
 $PersistentApiReady    = (-not [string]::IsNullOrWhiteSpace($PersistentPanelUrl)) -and (-not [string]::IsNullOrWhiteSpace($PersistentAgentToken))
 $script:PersistentFingerprint = $null
+$script:PersistentFingerprintGood = $null
 $script:PersistentLastSync = $null
 $script:PersistentRestoredFiles = 0
 $script:PersistentRestoredBytes = [long]0
@@ -146,25 +147,73 @@ function Get-PersistentSources {
   )
 }
 
+function Get-PersistentFilesResilient {
+  param([string]$Path)
+  # Walk filesystem dengan .NET: setiap direktori dibaca dalam try/catch
+  # tersendiri sehingga file/direktori yang hilang di tengah jalan (npm
+  # sedang menulis node_modules, bot menulis sesi) hanya dilewati siklus
+  # ini — tidak pernah membunuh script yang berjalan. Folder regenerable
+  # dilewati SAAT WALK (bukan setelah enumerasi), sehingga pemindaian
+  # tidak lagi menelusuri puluhan ribu file node_modules setiap 15 detik
+  # dan permukaan race-nya hilang bersamaan dengan biaya IO-nya.
+  $results = New-Object System.Collections.Generic.List[object]
+  $stack = New-Object System.Collections.Generic.Stack[string]
+  try {
+    if (-not (Test-Path -LiteralPath $Path)) { return $results }
+  } catch { return $results }
+  $stack.Push($Path)
+  while ($stack.Count -gt 0) {
+    $dir = $stack.Pop()
+    $files = @()
+    try { $files = [System.IO.Directory]::GetFiles($dir) } catch { $files = @() }
+    foreach ($entry in $files) {
+      try { $results.Add([System.IO.FileInfo]::new($entry)) } catch { }
+    }
+    $subdirs = @()
+    try { $subdirs = [System.IO.Directory]::GetDirectories($dir) } catch { $subdirs = @() }
+    foreach ($sub in $subdirs) {
+      $name = [System.IO.Path]::GetFileName($sub)
+      if ($name -in @("node_modules", ".venv", "__pycache__", ".cache")) { continue }
+      try {
+        if (([System.IO.File]::GetAttributes($sub) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+      } catch { continue }
+      $stack.Push($sub)
+    }
+  }
+  return $results
+}
+
 function Get-PersistentFingerprint {
   # Sidik jari isi folder sumber (jumlah file + waktu tulis terbaru) untuk
   # mendeteksi perubahan hampir real-time tanpa FileSystemWatcher: loop
   # utama memeriksa ini setiap 15 detik dan menyinkronkan segera setelah
   # perubahan terdeteksi, jauh sebelum sesi dihentikan manual.
-  $count = 0
-  $latestTicks = [long]0
-  foreach ($source in (Get-PersistentSources)) {
-    if (-not (Test-Path $source.Path)) { continue }
-    foreach ($file in (Get-ChildItem -Path $source.Path -Recurse -File -Force -ErrorAction SilentlyContinue)) {
-      if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
-      if ($file.FullName -match '\\(node_modules|\.venv|__pycache__|\.cache)\\') { continue }
-      $count++
-      if ($file.LastWriteTimeUtc.Ticks -gt $latestTicks) { $latestTicks = $file.LastWriteTimeUtc.Ticks }
+  # Kegagalan pemindaian (race dengan proses yang menulis file) TIDAK
+  # boleh menghentikan sesi: kembalikan sidik terakhir yang baik sehingga
+  # loop menganggap tidak berubah siklus ini dan sinkron berkala tetap
+  # berjalan. Insiden produksi 2026-12-12: error Get-ChildItem rekursif
+  # di fungsi ini (tanpa pelindung) mematikan seluruh sesi + instalasi.
+  try {
+    $count = 0
+    $latestTicks = [long]0
+    foreach ($source in (Get-PersistentSources)) {
+      foreach ($file in (Get-PersistentFilesResilient -Path $source.Path)) {
+        try {
+          if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+          $count++
+          if ($file.LastWriteTimeUtc.Ticks -gt $latestTicks) { $latestTicks = $file.LastWriteTimeUtc.Ticks }
+          if ($count -ge 20000) { break }
+        } catch { continue }
+      }
       if ($count -ge 20000) { break }
     }
-    if ($count -ge 20000) { break }
+    $fingerprint = "$count|$latestTicks"
+    $script:PersistentFingerprintGood = $fingerprint
+    return $fingerprint
+  } catch {
+    if ($script:PersistentFingerprintGood) { return [string]$script:PersistentFingerprintGood }
+    return "0|0"
   }
-  return "$count|$latestTicks"
 }
 
 function Get-PersistentTempRoot {
@@ -275,16 +324,18 @@ function Sync-PersistentData {
     foreach ($source in (Get-PersistentSources)) {
       if (-not (Test-Path -LiteralPath $source.Path)) { continue }
       $anySourceExists = $true
-      foreach ($file in @(Get-ChildItem -Path $source.Path -Recurse -File -Force -ErrorAction SilentlyContinue)) {
-        if ($null -eq $file) { continue }
-        if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
-        $relative = $file.FullName.Substring($source.Path.Length).TrimStart("\")
-        if (Test-PersistentRegenerable $relative) { continue }
-        $candidates.Add([PSCustomObject]@{
-          FullName = $file.FullName; Length = [long]$file.Length
-          Source = $source.Name; Relative = $relative
-          Important = (Test-PersistentImportant $source.Name $relative)
-        })
+      foreach ($file in (Get-PersistentFilesResilient -Path $source.Path)) {
+        try {
+          if ($null -eq $file) { continue }
+          if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+          $relative = $file.FullName.Substring($source.Path.Length).TrimStart("\")
+          if (Test-PersistentRegenerable $relative) { continue }
+          $candidates.Add([PSCustomObject]@{
+            FullName = $file.FullName; Length = [long]$file.Length
+            Source = $source.Name; Relative = $relative
+            Important = (Test-PersistentImportant $source.Name $relative)
+          })
+        } catch { continue }
       }
     }
     if (-not $anySourceExists) {
@@ -642,13 +693,48 @@ function Start-KochRunner {
   }
 }
 
+function Request-DepInstallGrace {
+  # Grace period terbatas: bila masa sesi hampir habis TETAPI instalasi
+  # dependency masih berjalan menurut status lokal KochRunner (baru saja
+  # diperbarui), minta panel memperpanjang expires_at sesi 5 menit.
+  # Panel adalah penegak batas totalnya (maks 15 menit per instalasi)
+  # dan hanya menyetujui bila instalasinya memang masih aktif menurut
+  # laporan panel sendiri, jadi sesi tidak hidup tanpa batas dan masa
+  # aktif pengguna tidak diubah diam-diam di luar kebijakan ini.
+  if (-not $PersistentApiReady) { return $null }
+  $statusPath = "C:\ProgramData\Kochengsdex\bot-agent\deps-status.json"
+  if (-not (Test-Path -LiteralPath $statusPath)) { return $null }
+  try {
+    $deps = Get-Content -LiteralPath $statusPath -Raw -ErrorAction Stop | ConvertFrom-Json
+    if ($deps.status -ne "installing") { return $null }
+    $updated = [datetimeoffset]::Parse([string]$deps.updated_at)
+    if ((([datetimeoffset]::UtcNow) - $updated).TotalSeconds -gt 180) { return $null }
+  } catch { return $null }
+  try {
+    $body = @{ minutes = 5 } | ConvertTo-Json
+    $result = Invoke-RestMethod -Method Post `
+      -Uri ($PersistentPanelUrl + "/api/agent3/deps/grace") `
+      -Headers (Get-PersistentApiHeaders) -ContentType "application/json" -Body $body `
+      -TimeoutSec 60 -ErrorAction Stop
+    if (-not $result.ok -or -not $result.expires_at) { return $null }
+    Write-Host "[Kochengsdex] dependency installation still running near expiry; panel granted +5 minute(s) grace (used $($result.grace_used_minutes)/$($result.grace_max_minutes) minutes)"
+    return ([datetimeoffset]::Parse([string]$result.expires_at)).UtcDateTime
+  } catch {
+    Write-Host "    dependency-install grace request failed (session ends as scheduled): $($_.Exception.Message)" -ForegroundColor Yellow
+    return $null
+  }
+}
+
 function Stop-KochRunner {
   try {
     $agentDir = "C:\ProgramData\Kochengsdex\bot-agent"
     $stopFile = Join-Path $agentDir "stop"
     New-Item -ItemType File -Path $stopFile -Force -ErrorAction SilentlyContinue | Out-Null
     if ($script:BotAgentProcess -and -not $script:BotAgentProcess.HasExited) {
-      $script:BotAgentProcess.WaitForExit(6000) | Out-Null
+      # Runner diberi waktu menutup perintah berjalan secara teratur
+      # (payload akhir 'interrupted' untuk instalasi yang terpotong)
+      # sebelum dipaksa berhenti.
+      $script:BotAgentProcess.WaitForExit(30000) | Out-Null
       if (-not $script:BotAgentProcess.HasExited) {
         Stop-Process -Id $script:BotAgentProcess.Id -Force -ErrorAction SilentlyContinue
       }
@@ -1372,8 +1458,19 @@ Update-RunnerMetrics
 $lastPersistentSync = $script:PersistentLastSync
 if ($null -eq $lastPersistentSync) { $lastPersistentSync = Get-Date }
 $lastAliveMinute = -1
+$depsGraceLastAttempt = $null
 while ($true) {
   $remaining = $expires - (Get-Date).ToUniversalTime()
+  if ($remaining.TotalSeconds -le 120 -and $remaining.TotalSeconds -gt 0) {
+    $dueForGrace = $true
+    if ($null -ne $depsGraceLastAttempt -and ((Get-Date) - $depsGraceLastAttempt).TotalSeconds -lt 60) { $dueForGrace = $false }
+    if ($dueForGrace) {
+      $depsGraceLastAttempt = Get-Date
+      $newExpires = Request-DepInstallGrace
+      if ($null -ne $newExpires -and $newExpires -gt $expires) { $expires = $newExpires }
+    }
+    $remaining = $expires - (Get-Date).ToUniversalTime()
+  }
   if ($remaining.TotalSeconds -le 0) { break }
   $left = [int][Math]::Ceiling($remaining.TotalMinutes)
   if ($left -ne $lastAliveMinute) {
@@ -1407,7 +1504,13 @@ while ($true) {
     Start-Sleep -Seconds $script:BotAgentRestartDelaySec
     Start-KochRunner
   }
-  $changed = $PersistentEnabled -and ((Get-PersistentFingerprint) -ne $script:PersistentFingerprint)
+  $changed = $false
+  try {
+    $changed = $PersistentEnabled -and ((Get-PersistentFingerprint) -ne $script:PersistentFingerprint)
+  } catch {
+    Write-Host "    WARNING: persistent change detection failed this cycle (session continues): $($_.Exception.Message)" -ForegroundColor Yellow
+    $changed = $false
+  }
   $sinceSync = ((Get-Date) - $lastPersistentSync).TotalSeconds
   if (($changed -and $sinceSync -ge 45) -or ($sinceSync -ge ($PersistentSyncMin * 60))) {
     Sync-PersistentData
