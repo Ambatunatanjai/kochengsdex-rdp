@@ -57,6 +57,8 @@ $FrpcZipSha256 = "5197c1b69564089cdc229fc1260a0e25db1e722b1b7db45fe1542c3c43edf9
 $script:FrpcProcess = $null
 $script:FrpcReady = $false
 $script:BotAgentProcess = $null
+$script:BotAgentStartedAt = $null
+$script:BotAgentRestartDelaySec = 5
 
 function Write-Step($message) {
   Write-Host ""
@@ -424,6 +426,7 @@ function Start-KochRunner {
       -WorkingDirectory $agentDir -WindowStyle Hidden -PassThru `
       -RedirectStandardOutput (Join-Path $agentDir "bot-agent.log") `
       -RedirectStandardError (Join-Path $agentDir "bot-agent.err.log")
+    $script:BotAgentStartedAt = Get-Date
     Write-Ok "Kocheng Runner started (pid $($script:BotAgentProcess.Id))"
   } catch {
     Write-Skip "Kocheng Runner could not be started: $($_.Exception.Message)"
@@ -1120,7 +1123,25 @@ while ($true) {
     try { Start-FrpcTunnel } catch { Write-Host "    FRPC restart failed; panel endpoint verification will fail closed" }
   }
   if ($script:BotAgentProcess -and $script:BotAgentProcess.HasExited) {
-    Write-Host "[Kochengsdex] Kocheng Runner exited; restarting it"
+    $agentExitCode = $null
+    try { $agentExitCode = $script:BotAgentProcess.ExitCode } catch { }
+    $agentRuntimeSec = $null
+    if ($script:BotAgentStartedAt) {
+      $agentRuntimeSec = [int]((Get-Date) - $script:BotAgentStartedAt).TotalSeconds
+    }
+    # Backoff supervisor: restart instan membuat Runner berputar cepat
+    # (starting/connected berulang) saat penyebabnya persisten, mis.
+    # token ditolak panel (exit code 3). Proses yang hidup sehat >=2
+    # menit mereset delay; crash cepat menggandakannya sampai maks 60 dtk.
+    if ($agentRuntimeSec -ne $null -and $agentRuntimeSec -ge 120) {
+      $script:BotAgentRestartDelaySec = 5
+    } elseif ($agentExitCode -eq 3) {
+      $script:BotAgentRestartDelaySec = [Math]::Min(60, [Math]::Max(30, $script:BotAgentRestartDelaySec * 2))
+    } else {
+      $script:BotAgentRestartDelaySec = [Math]::Min(60, $script:BotAgentRestartDelaySec * 2)
+    }
+    Write-Host "[Kochengsdex] Kocheng Runner exited (exit code $agentExitCode, runtime ${agentRuntimeSec}s); restarting in $($script:BotAgentRestartDelaySec)s"
+    Start-Sleep -Seconds $script:BotAgentRestartDelaySec
     Start-KochRunner
   }
   $changed = $PersistentEnabled -and ((Get-PersistentFingerprint) -ne $script:PersistentFingerprint)
