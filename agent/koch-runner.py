@@ -27,7 +27,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-AGENT_VERSION = "1.10.0"
+AGENT_VERSION = "1.11.0"
 NODE_ENTRY_CANDIDATES = ("index.js", "server.js", "app.js", "main.js", "bot.js")
 PYTHON_ENTRY_CANDIDATES = ("main.py", "app.py", "bot.py", "run.py")
 
@@ -211,6 +211,36 @@ def parse_requirement_line(line: str) -> tuple[str, str] | None:
     if not match:
         return None
     return (match.group(1), raw)
+
+
+def pyproject_dependency_names(project_dir: Path) -> list[str]:
+    """Nama distribusi dari deklarasi dependencies pyproject/poetry.
+
+    Kosong berarti project tidak mendeklarasikan dependency di sana —
+    pemanggil tidak boleh mengarang daftar package.
+    """
+    path = project_dir / "pyproject.toml"
+    try:
+        import tomllib
+
+        with open(path, "rb") as fh:
+            data = tomllib.load(fh)
+    except (OSError, ValueError, ModuleNotFoundError):
+        return []
+    specs: list[str] = []
+    project = data.get("project") or {}
+    if isinstance(project, dict):
+        specs += [str(s) for s in (project.get("dependencies") or [])]
+    poetry = ((data.get("tool") or {}).get("poetry") or {})
+    poetry_deps = poetry.get("dependencies") if isinstance(poetry, dict) else None
+    if isinstance(poetry_deps, dict):
+        specs += [f"{name}" for name in poetry_deps.keys() if str(name).lower() != "python"]
+    names: list[str] = []
+    for spec in specs:
+        parsed = parse_requirement_line(spec)
+        if parsed is not None and parsed[0]:
+            names.append(parsed[0])
+    return names
 
 
 def parse_requirements_file(path: Path, _seen: set[Path] | None = None, _depth: int = 0) -> list[tuple[str, str]]:
@@ -1229,25 +1259,53 @@ class KochRunner:
     def _validate_python_deps(
         self, venv_python: Path, dist_names: list[str], degraded: set[str]
     ) -> tuple[str | None, list[str]]:
-        """Tiap distribusi terpasang di venv (metadata), bukan sekadar folder.
+        """Distribusi wajib harus benar-benar terpasang DAN bisa di-import.
 
-        Distribusi yang gagal dipasang di fase per-package masuk
-        `degraded` → peringatan. Distribusi wajib yang hilang tanpa
-        degradasi tercatat → kegagalan dengan penyebabnya.
+        Nama modul import dicari dari metadata distribusi
+        (packages_distributions: modul→distribusi), bukan diasumsikan
+        sama dengan nama PyPI (Pillow→PIL, PyYAML→yaml, dst). Distribusi
+        yang hilang/gagal import SELALU kegagalan — termasuk yang masuk
+        daftar `degraded` (alasan degradasi dari fase instalasi dicantumkan
+        pada pesan); degradasi tidak pernah mengubah package wajib
+        menjadi opsional. Hasil `pip check` dilaporkan sebagai peringatan.
         """
         names = [n for n in dict.fromkeys(dist_names) if n]
         if not names:
             return None, []
         script = (
-            "import json,sys\n"
+            "import json,subprocess,sys\n"
             "from importlib import metadata\n"
-            "missing=[]\n"
+            "missing=[]; import_errors=[]\n"
+            "try:\n"
+            " dist_map=metadata.packages_distributions()\n"
+            "except Exception:\n"
+            " dist_map={}\n"
+            "mods_by_dist={}\n"
+            "for _mod,_dists in dist_map.items():\n"
+            " for _d in _dists:\n"
+            "  mods_by_dist.setdefault(str(_d).lower(),[]).append(_mod)\n"
             "for name in json.loads(sys.argv[1]):\n"
             " try:\n"
             "  metadata.version(name)\n"
             " except Exception:\n"
-            "  missing.append(name)\n"
-            "print('VALIDATION_JSON '+json.dumps({'missing':missing}))\n"
+            "  missing.append(name); continue\n"
+            " candidates=mods_by_dist.get(name.lower()) or [name.replace('-','_').replace('.','_')]\n"
+            " ok=False; last=''\n"
+            " for cand in candidates:\n"
+            "  try:\n"
+            "   __import__(cand); ok=True; break\n"
+            "  except Exception as exc:\n"
+            "   last=f'{cand}: {type(exc).__name__}: {exc}'\n"
+            " if not ok:\n"
+            "  import_errors.append(f'{name} ({last})')\n"
+            "pip_lines=[]\n"
+            "try:\n"
+            " _r=subprocess.run([sys.executable,'-m','pip','check'],capture_output=True,text=True,timeout=60)\n"
+            " pip_lines=[ln for ln in ((_r.stdout or '')+(_r.stderr or '')).splitlines() if ln.strip()]\n"
+            " pip_ok=(_r.returncode==0)\n"
+            "except Exception as _e:\n"
+            " pip_lines=[f'pip check gagal dijalankan: {_e}']; pip_ok=False\n"
+            "print('VALIDATION_JSON '+json.dumps({'missing':missing,'importErrors':import_errors,'pipCheckOk':pip_ok,'pipCheck':pip_lines[:8]}))\n"
         )
         script_path = Path(self.config.get("config_dir") or ".") / "validate-python-deps.py"
         try:
@@ -1275,15 +1333,28 @@ class KochRunner:
         except ValueError:
             return "Laporan validasi dependency Python rusak.", []
         missing = [str(m) for m in (report.get("missing") or [])]
-        degraded_lower = {d.lower() for d in degraded}
-        hard = [m for m in missing if m.lower() not in degraded_lower]
-        warnings = [f"{m}: tidak terpasang (build/install gagal di fase per-package)" for m in missing if m.lower() in degraded_lower]
-        if hard:
+        import_errors = [str(m) for m in (report.get("importErrors") or [])]
+        warnings: list[str] = []
+        if not report.get("pipCheckOk", True):
+            warnings += [f"pip check venv: {ln}" for ln in (report.get("pipCheck") or [])]
+        hard_names = list(dict.fromkeys([*missing, *[e.split(" (", 1)[0] for e in import_errors]]))
+        if hard_names:
             pyver = self._python_version_of(venv_python) or "?"
-            return (
-                f"Dependency Python tidak ditemukan di venv (Python {pyver}) setelah instalasi: "
-                + ", ".join(sorted(hard)[:12])
-            ), warnings
+            reasons = []
+            degraded_lower = {str(d).lower(): str(d) for d in degraded}
+            for entry in import_errors:
+                if entry.split(" (", 1)[0].lower() in degraded_lower:
+                    reasons.append(entry)
+            parts = [
+                f"Dependency Python wajib gagal divalidasi di venv (Python {pyver}): "
+                + ", ".join(sorted(hard_names)[:12])
+            ]
+            if reasons:
+                parts.append("Penyebab import: " + "; ".join(reasons[:4])[:300])
+            degraded_hits = [str(degraded[k]) for k in degraded if str(k).lower() in {h.lower() for h in hard_names}]
+            if degraded_hits:
+                parts.append("Penyebab instalasi: " + "; ".join(degraded_hits[:4])[:300])
+            return " | ".join(parts), warnings
         return None, warnings
 
     def _fetch_manifest(self) -> dict:
@@ -2394,11 +2465,19 @@ class KochRunner:
             return
 
         # Python
-        self.emit(f"Memeriksa project Python... Python {sys.version.split()[0]} tersedia.")
+        selected_py = self._select_python_executable(base)
+        self.emit(
+            f"Memeriksa project Python... Python {self._python_version_of(selected_py) or sys.version.split()[0]} "
+            f"({selected_py}) tersedia."
+        )
+        # Urutan deklarasi yang jelas: requirements.txt → requirements-dev.txt
+        # (hanya bila requirements utama tidak ada) → pyproject.toml.
         requirements = base / "requirements.txt"
+        if not requirements.is_file() and (base / "requirements-dev.txt").is_file():
+            requirements = base / "requirements-dev.txt"
         pyproject = base / "pyproject.toml"
         if requirements.is_file():
-            self.emit("requirements.txt ditemukan.")
+            self.emit(f"{requirements.name} ditemukan.")
         elif pyproject.is_file():
             self.emit("pyproject.toml ditemukan.")
         self.emit("Memeriksa virtual environment...")
@@ -2435,6 +2514,19 @@ class KochRunner:
             self.emit("Tidak ada requirements.txt/pyproject.toml; melewati instalasi dependency.")
             return
         if not created and self._deps_state_matches("python", base):
+            # State cocok bukan alasan melewatkan validasi import: jalankan
+            # pemeriksaan venv yang sama agar modul hilang terdeteksi di
+            # sini (dengan penyebab jelas), bukan sebagai crash bot nanti.
+            if requirements.is_file():
+                skip_names = [name for name, _raw in parse_requirements_file(requirements)]
+            else:
+                skip_names = pyproject_dependency_names(base)
+            if skip_names:
+                skip_error, _skip_warnings = self._validate_python_deps(venv_python, skip_names, {})
+                if skip_error:
+                    self._emit_deps_final("python", base, "failed", started=time.monotonic(),
+                                          error=skip_error)
+                    raise RuntimeError(skip_error)
             self.emit("Dependency sudah sesuai. Melewati instalasi ulang.")
             return
         self.emit("Dependency belum tersedia atau berubah. Menginstal dependency yang belum tersedia...")
@@ -2462,8 +2554,22 @@ class KochRunner:
                                       error=f"Instalasi wheel timeout: {exc}")
                 raise RuntimeError(f"Instalasi wheel timeout: {exc}") from exc
             if binary_code == 0:
+                # Exit code pip bukan bukti import berhasil: validasi dulu.
+                req_names = [name for name, _raw in parse_requirements_file(requirements)]
+                if not req_names:
+                    self.emit(
+                        "requirements tidak mendeklarasikan package apa pun; tidak ada validasi import yang dilakukan.",
+                        "stderr",
+                    )
+                validation_error, load_warnings = self._validate_python_deps(venv_python, req_names, {})
+                if validation_error:
+                    self._emit_deps_final("python", base, "failed", started=install_started, exit_code=0,
+                                          error=validation_error)
+                    raise RuntimeError(validation_error)
                 self._write_deps_state("python", base)
-                self._emit_deps_final("python", base, "success", started=install_started, exit_code=0)
+                warning_text = ("; ".join(load_warnings)[:420] if load_warnings else None)
+                self._emit_deps_final("python", base, "success", started=install_started, exit_code=0,
+                                      error=warning_text)
                 self.emit("Dependency berhasil diinstal dan tervalidasi.")
                 return
             # Fase 2: sebagian package tidak punya wheel. Instal satu per
@@ -2482,9 +2588,14 @@ class KochRunner:
                     deps_progress_payload("python", _done_package_count(base, "python", None), total_now,
                                           label_pkg, time.monotonic() - install_started, "installing")
                 )
-                pkg_cmd = base_pip + ["install", "--prefer-binary", raw_spec]
+                # Wheel dulu per package (tanpa kompilasi); hanya bila tidak
+                # ada wheel yang cocok, izinkan sdist dengan --prefer-binary.
+                pkg_cmd = base_pip + ["install", "--only-binary=:all:", raw_spec]
                 try:
-                    pkg_code = self._run_stream(pkg_cmd, base, timeout=1200)
+                    pkg_code = self._run_stream(pkg_cmd, base, timeout=900)
+                    if pkg_code != 0:
+                        pkg_cmd = base_pip + ["install", "--prefer-binary", raw_spec]
+                        pkg_code = self._run_stream(pkg_cmd, base, timeout=1200)
                 except InterruptedError as exc:
                     self._emit_deps_final("python", base, "interrupted", started=install_started,
                                           error=str(exc), current=label_pkg)
@@ -2497,18 +2608,25 @@ class KochRunner:
                     degraded[dist_name or raw_spec] = f"{label_pkg}: {summary}"
                     self.emit(f"Package {label_pkg} gagal dipasang (exit {pkg_code}); ditandai terdegradasi.", "stderr")
             validation_error, load_warnings = self._validate_python_deps(
-                venv_python, [name for name, _raw in req_specs], set(degraded)
+                venv_python, [name for name, _raw in req_specs], degraded
             )
-            warnings = list(degraded.values()) + load_warnings
             if validation_error:
+                # Package wajib yang gagal TIDAK menjadi peringatan sukses:
+                # instalasi gagal dan bot tidak dijalankan (handle_start
+                # berhenti di sini).
+                if degraded:
+                    validation_error += " | Kegagalan instalasi: " + "; ".join(
+                        degraded[k] for k in degraded if k.lower() in validation_error.lower()
+                    )[:300]
                 self._emit_deps_final("python", base, "failed", started=install_started, exit_code=0,
                                       error=validation_error)
                 raise RuntimeError(validation_error)
+            warnings = load_warnings
             self._write_deps_state("python", base)
             warning_text = None
             if warnings:
-                warning_text = "Dependency terdegradasi: " + "; ".join(warnings)[:420]
-                self.emit(f"Instalasi selesai dengan {len(warnings)} peringatan degradasi: {warning_text}", "stderr")
+                warning_text = "Peringatan validasi: " + "; ".join(warnings)[:420]
+                self.emit(f"Instalasi selesai dengan peringatan: {warning_text}", "stderr")
             self._emit_deps_final("python", base, "success", started=install_started, exit_code=0, error=warning_text)
             self.emit("Dependency berhasil diinstal dan tervalidasi.")
             return
@@ -2523,6 +2641,17 @@ class KochRunner:
                 f"{label} gagal dengan exit code {code} (Python {pyver}): "
                 f"{summarize_install_failure(self._output_tail)}"
             )
+        declared = pyproject_dependency_names(base)
+        if not declared:
+            self.emit(
+                "pyproject.toml tidak mendeklarasikan dependencies; tidak ada daftar package yang dikarang runner.",
+                "stderr",
+            )
+        validation_error, load_warnings = self._validate_python_deps(venv_python, declared, {})
+        if validation_error:
+            raise RuntimeError(validation_error)
+        if load_warnings:
+            self.emit("Peringatan validasi: " + "; ".join(load_warnings)[:300], "stderr")
         self._write_deps_state("python", base)
         self.emit("Dependency berhasil diinstal.")
 
@@ -2797,6 +2926,14 @@ class KochRunner:
                     f"Script prestart gagal dengan exit code {pre_code}: "
                     f"{summarize_install_failure(self._output_tail)}"
                 )
+        # Bangun ULANG perintah start setelah dependency dipastikan siap.
+        # Khusus Python: build pertama mungkin menunjuk interpreter global
+        # karena .venv belum ada; ensure_deps baru saja membuatnya dan
+        # memasang package ke sana. Tanpa rebuild ini bot dijalankan
+        # interpreter yang salah dan gagal "No module named ..." padahal
+        # instalasi ke venv sebenarnya berhasil.
+        runtime, cmd, base = self.build_start_command(runtime_cfg, entry_cfg)
+        self._prestart_pending = False
         self.emit("Menjalankan bot...")
         self.start_bot(cmd, runtime, " ".join(cmd[:2]), cwd=base)
         # Verifikasi nyata: beri proses sesaat untuk crash awal (import
