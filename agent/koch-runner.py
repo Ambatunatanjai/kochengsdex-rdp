@@ -1269,8 +1269,10 @@ class KochRunner:
         """Validasi dependency Node benar-benar dapat dipakai setelah instalasi.
 
         Memeriksa setiap dependency langsung: direktori + package.json ada
-        di node_modules, dapat di-resolve, dan dapat di-require. Kegagalan
-        ESM murni (ERR_REQUIRE_ESM) bukan kegagalan — paket ESM valid.
+        di node_modules, dapat di-resolve, dan dapat dimuat sesuai
+        formatnya — CommonJS lewat require(), ESM (termasuk top-level
+        await, mis. mupdf) lewat dynamic import(). Kegagalan require()
+        pada paket ESM bukan kegagalan instalasi.
         Paket yang script instalasinya gagal di fase rebuild masuk daftar
         `degraded`: kegagalan muatnya dilaporkan sebagai peringatan,
         bukan kegagalan total (instalasi paket lain tetap sah).
@@ -1288,17 +1290,30 @@ class KochRunner:
             deps += [str(k) for k in (manifest.get(field) or {}).keys()]
         if not deps:
             return None, []
+        # Validasi mengikuti format paket: paket CommonJS di-require, paket
+        # ESM (termasuk yang memakai top-level await, mis. mupdf) divalidasi
+        # lewat dynamic import() — require() pada ESM graph ber-TLA
+        # melempar ERR_REQUIRE_ASYNC_MODULE dan BUKAN kegagalan instalasi.
         script = (
             "const fs=require('fs'),path=require('path');\n"
+            "const {pathToFileURL}=require('url');\n"
             "const base=process.argv[2]; const deps=JSON.parse(process.argv[3]);\n"
             "const {createRequire}=require('module'); const req=createRequire(path.join(base,'package.json'));\n"
             "const missing=[]; const loadErrors=[];\n"
-            "for(const dep of deps){const dir=path.join(base,'node_modules',...dep.split('/'));\n"
-            " if(!fs.existsSync(path.join(dir,'package.json'))){missing.push(dep);continue;}\n"
-            " let restricted=false;\n"
-            " try{req.resolve(dep);}catch(e){if(e.code==='ERR_PACKAGE_PATH_NOT_EXPORTED'){restricted=true;}else{missing.push(dep);continue;}}\n"
-            " if(!restricted){try{req(dep);}catch(e){if(e.code==='ERR_REQUIRE_ESM'){}else{loadErrors.push(dep+': '+(e.code||'')+' '+String(e.message||e).split('\\n')[0]);}}}}\n"
-            "console.log('VALIDATION_JSON '+JSON.stringify({missing,loadErrors}));\n"
+            "(async()=>{\n"
+            " for(const dep of deps){const dir=path.join(base,'node_modules',...dep.split('/'));\n"
+            "  if(!fs.existsSync(path.join(dir,'package.json'))){missing.push(dep);continue;}\n"
+            "  let entry=null; let restricted=false;\n"
+            "  try{entry=req.resolve(dep);}catch(e){if(e.code==='ERR_PACKAGE_PATH_NOT_EXPORTED'){restricted=true;}else{missing.push(dep);continue;}}\n"
+            "  if(restricted){continue;}\n"
+            "  try{req(dep);}catch(e){\n"
+            "   if(e.code==='ERR_REQUIRE_ESM'||e.code==='ERR_REQUIRE_ASYNC_MODULE'){\n"
+            "    try{await import(pathToFileURL(entry).href);}catch(e2){loadErrors.push(dep+': '+(e2.code||'')+' '+String(e2.message||e2).split('\\n')[0]);}\n"
+            "   }else{loadErrors.push(dep+': '+(e.code||'')+' '+String(e.message||e).split('\\n')[0]);}\n"
+            "  }\n"
+            " }\n"
+            " console.log('VALIDATION_JSON '+JSON.stringify({missing,loadErrors}));\n"
+            "})().catch(e=>{console.log('VALIDATION_JSON '+JSON.stringify({missing:[],loadErrors:['validator: '+String((e&&e.message)||e).split('\\n')[0]]}));});\n"
         )
         script_path = Path(self.config.get("config_dir") or ".") / "validate-deps.js"
         try:
