@@ -148,7 +148,7 @@ function Get-PersistentSources {
 }
 
 function Get-PersistentFilesResilient {
-  param([string]$Path)
+  param([string]$Path, [string[]]$ExtraSkipDirs = @())
   # Walk filesystem dengan .NET: setiap direktori dibaca dalam try/catch
   # tersendiri sehingga file/direktori yang hilang di tengah jalan (npm
   # sedang menulis node_modules, bot menulis sesi) hanya dilewati siklus
@@ -174,6 +174,7 @@ function Get-PersistentFilesResilient {
     foreach ($sub in $subdirs) {
       $name = [System.IO.Path]::GetFileName($sub)
       if ($name -in @("node_modules", ".venv", "__pycache__", ".cache")) { continue }
+      if ($ExtraSkipDirs -contains $name) { continue }
       try {
         if (([System.IO.File]::GetAttributes($sub) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
       } catch { continue }
@@ -197,7 +198,13 @@ function Get-PersistentFingerprint {
     $count = 0
     $latestTicks = [long]0
     foreach ($source in (Get-PersistentSources)) {
-      foreach ($file in (Get-PersistentFilesResilient -Path $source.Path)) {
+      # npm-cache & browser-cache dikecualikan dari fingerprint: keduanya
+      # berubah setiap detik selama instalasi berjalan (unduh tarball /
+      # browser binary). Tanpa pengecualian ini loop sesi akan memicu
+      # snapshot (salin+zip+unggah) berulang-ulang di tengah instalasi dan
+      # memperlambatnya secara nyata. Cache tetap ikut snapshot
+      # berkala/final (lihat Sync-PersistentData).
+      foreach ($file in (Get-PersistentFilesResilient -Path $source.Path -ExtraSkipDirs @("npm-cache", "browser-cache"))) {
         try {
           if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
           $count++
@@ -314,11 +321,27 @@ function Test-PersistentImportant {
   return $false
 }
 
+function Test-DepInstallActive {
+  # True bila KochRunner melaporkan instalasi dependency masih aktif
+  # (status lokal deps-status.json baru saja diperbarui). Dipakai untuk
+  # tidak menyalin npm-cache yang sedang ditulis npm pada snapshot
+  # tengah-instalasi — cache ikut snapshot final setelah runner berhenti.
+  $statusPath = "C:\ProgramData\Kochengsdex\bot-agent\deps-status.json"
+  if (-not (Test-Path -LiteralPath $statusPath)) { return $false }
+  try {
+    $deps = Get-Content -LiteralPath $statusPath -Raw -ErrorAction Stop | ConvertFrom-Json
+    if ($deps.status -notin @("preparing", "installing", "validating")) { return $false }
+    $updated = [datetimeoffset]::Parse([string]$deps.updated_at)
+    return ((([datetimeoffset]::UtcNow) - $updated).TotalSeconds -le 180)
+  } catch { return $false }
+}
+
 function Sync-PersistentData {
   if (-not $PersistentEnabled) { return }
   if (-not $PersistentApiReady) { return }
   try {
     Write-Step "Saving persistent data to panel storage"
+    $depsActive = Test-DepInstallActive
     $candidates = New-Object System.Collections.Generic.List[object]
     $anySourceExists = $false
     foreach ($source in (Get-PersistentSources)) {
@@ -330,6 +353,11 @@ function Sync-PersistentData {
           if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
           $relative = $file.FullName.Substring($source.Path.Length).TrimStart("\")
           if (Test-PersistentRegenerable $relative) { continue }
+          # Saat instalasi berjalan, npm-cache sedang ditulis npm: salin di
+          # tengah jalan berisiko mengambil file setengah tertulis dan
+          # menghabiskan IO untuk zip besar. Cache ikut snapshot setelah
+          # instalasi selesai / sesi berakhir (runner sudah berhenti).
+          if ($depsActive -and $source.Name -eq "kochengsdex-data" -and ($relative -like "npm-cache\*" -or $relative -like "browser-cache\*")) { continue }
           $candidates.Add([PSCustomObject]@{
             FullName = $file.FullName; Length = [long]$file.Length
             Source = $source.Name; Relative = $relative
@@ -353,7 +381,11 @@ function Sync-PersistentData {
     $skippedCapOther = 0
     $skippedCapOtherBytes = [long]0
     $skippedBigOther = 0
-    $ordered = @($candidates | Where-Object { $_.Important } | Sort-Object Length) + @($candidates | Where-Object { -not $_.Important } | Sort-Object Length)
+    # Tier: 1) penting (sesi/db), 2) npm-cache (percepatan instalasi
+    # berikutnya — hanya terisi setelah instalasi selesai), 3) sisanya.
+    # Urutan ini mencegah file media besar menghabiskan kuota snapshot
+    # sebelum cache yang kecil-kecil namun menentukan kecepatan instalasi.
+    $ordered = @($candidates | Where-Object { $_.Important } | Sort-Object Length) + @($candidates | Where-Object { -not $_.Important -and $_.Source -eq "kochengsdex-data" -and ($_.Relative -like "npm-cache\*" -or $_.Relative -like "browser-cache\*") } | Sort-Object Length) + @($candidates | Where-Object { -not $_.Important -and -not ($_.Source -eq "kochengsdex-data" -and ($_.Relative -like "npm-cache\*" -or $_.Relative -like "browser-cache\*")) } | Sort-Object Length)
     foreach ($candidate in $ordered) {
       $label = "$($candidate.Source)/$($candidate.Relative)"
       if ($candidate.Length -gt $PersistentFileMax) {
@@ -706,7 +738,7 @@ function Request-DepInstallGrace {
   if (-not (Test-Path -LiteralPath $statusPath)) { return $null }
   try {
     $deps = Get-Content -LiteralPath $statusPath -Raw -ErrorAction Stop | ConvertFrom-Json
-    if ($deps.status -ne "installing") { return $null }
+    if ($deps.status -notin @("preparing", "installing", "validating")) { return $null }
     $updated = [datetimeoffset]::Parse([string]$deps.updated_at)
     if ((([datetimeoffset]::UtcNow) - $updated).TotalSeconds -gt 180) { return $null }
   } catch { return $null }
@@ -890,7 +922,10 @@ function Restore-PersistentData {
       if ($source.Name -eq "kochengsdex-data") { $extraArgs = @("/XD", "node_modules", ".venv", "__pycache__", ".cache") }
       & robocopy.exe $saved $source.Path /E /R:1 /W:1 /NFL /NDL /NJH /NJS @extraArgs | Out-Null
       if ($LASTEXITCODE -ge 8) { throw "robocopy failed for $($source.Name) with exit code $LASTEXITCODE" }
-      $restored = @(Get-ChildItem -Path $saved -Recurse -File -Force -ErrorAction SilentlyContinue)
+      # Walk .NET tahan-error yang sama dengan fingerprint/snapshot:
+      # Get-ChildItem rekursif dapat melempar "The system cannot find the
+      # file specified" pada junction/reparse rusak di dalam data tersimpan.
+      $restored = @(Get-PersistentFilesResilient -Path $saved)
       $script:PersistentRestoredFiles += $restored.Count
       foreach ($file in $restored) { $script:PersistentRestoredBytes += [long]$file.Length }
       Write-Ok "restored $($source.Name): $($restored.Count) file(s)"

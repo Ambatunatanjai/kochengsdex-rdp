@@ -25,7 +25,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-AGENT_VERSION = "1.6.0"
+AGENT_VERSION = "1.7.0"
 NODE_ENTRY_CANDIDATES = ("index.js", "server.js", "app.js", "main.js", "bot.js")
 PYTHON_ENTRY_CANDIDATES = ("main.py", "app.py", "bot.py", "run.py")
 
@@ -381,6 +381,124 @@ def _done_package_count(base: Path, runtime: str, expected: set[str] | None) -> 
     return len(installed)
 
 
+def engines_min_node_major(project_dir: Path) -> int | None:
+    """Major Node minimum dari engines.node package.json (None bila tak ada)."""
+    pkg = project_dir / "package.json"
+    if not pkg.is_file():
+        return None
+    try:
+        data = json.loads(pkg.read_text(encoding="utf-8", errors="ignore"))
+    except (ValueError, OSError):
+        return None
+    spec = str(((data.get("engines") or {}).get("node")) or "")
+    if not spec:
+        return None
+    minimums = [int(n) for n in re.findall(r">=\s*(\d+)", spec)]
+    if not minimums:
+        match = re.match(r"\s*[\^~v=]*\s*(\d+)", spec)
+        if match:
+            minimums = [int(match.group(1))]
+    return max(minimums) if minimums else None
+
+
+def parse_node_version(text: str) -> tuple[int, int, int] | None:
+    match = re.search(r"v?(\d+)\.(\d+)\.(\d+)", text or "")
+    if not match:
+        return None
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+
+
+def lockfile_in_sync(project_dir: Path) -> bool | None:
+    """Periksa package.json vs lockfile npm; None bila tak dapat dinilai.
+
+    npm ci menolak jalan bila lockfile dan manifest tidak sinkron
+    (EUSAGE). Deteksi dini di Runner memungkinkan pemulihan terkontrol
+    (regen lockfile saja) dengan pesan yang jelas, bukan kegagalan
+    generik 'exit code 1' di tengah instalasi.
+    """
+    pkg = project_dir / "package.json"
+    lock = project_dir / "package-lock.json"
+    if not lock.is_file():
+        lock = project_dir / "npm-shrinkwrap.json"
+    if not pkg.is_file() or not lock.is_file():
+        return None
+    try:
+        manifest = json.loads(pkg.read_text(encoding="utf-8", errors="ignore"))
+        data = json.loads(lock.read_text(encoding="utf-8", errors="ignore"))
+    except (ValueError, OSError):
+        return None
+    wanted: dict[str, str] = {}
+    for field in ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies"):
+        for name, spec in (manifest.get(field) or {}).items():
+            wanted[str(name)] = str(spec)
+    packages = data.get("packages") or {}
+    root = packages.get("") if isinstance(packages, dict) else None
+    if isinstance(root, dict):
+        locked: dict[str, str] = {}
+        for field in ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies"):
+            for name, spec in (root.get(field) or {}).items():
+                locked[str(name)] = str(spec)
+        return wanted == locked
+    legacy = data.get("dependencies") or {}
+    if isinstance(legacy, dict) and legacy:
+        return set(wanted).issubset(set(legacy.keys()))
+    return None
+
+
+def summarize_install_failure(lines: list[str]) -> str:
+    """Ringkasan error fatal pertama dari output package manager.
+
+    Panel/console tetap menyimpan output lengkap (streaming), tetapi
+    pesan kegagalan untuk pengguna harus menunjuk baris penyebabnya —
+    bukan sekadar 'gagal dengan exit code 1'.
+    """
+    germane: list[str] = []
+    for raw in lines:
+        line = str(raw).strip()
+        if line.startswith("npm error"):
+            germane.append(line)
+    if not germane:
+        # pip (Python): kegagalan fatal diawali "ERROR:" / berisi traceback akhir.
+        for raw in lines:
+            line = str(raw).strip()
+            if line.startswith("ERROR:") or "error:" in line.lower():
+                germane.append(line)
+    picked: list[str] = []
+    for prefix in ("npm error code", "npm error path", "npm error command"):
+        for line in germane:
+            if (
+                line.startswith(prefix)
+                and not line.startswith("npm error command failed")
+                and line not in picked
+                and len(line) > len(prefix)
+            ):
+                picked.append(line)
+                break
+    markers = ("ERR!", "404", "Visual Studio", "Pre-built", "not installable", "EACCES", "ENOTFOUND", "ETIMEDOUT", "CERT_", "ENOENT")
+    for line in germane:
+        if len(picked) >= 4:
+            break
+        if line in picked or line.startswith(("npm error command failed", "npm error A complete log")):
+            continue
+        if any(marker in line for marker in markers):
+            picked.append(line)
+    for line in germane:
+        if len(picked) >= 4:
+            break
+        if line in picked or line.startswith(("npm error command failed", "npm error A complete log")):
+            continue
+        picked.append(line)
+    text = " | ".join(picked)[:450]
+    joined = "\n".join(lines)
+    if "Pre-built binaries not installable" in joined:
+        text += " | Prebuilt binary tidak tersedia untuk versi Node ini; periksa kompatibilitas versi Node."
+    elif "404 Not Found on " in joined:
+        text += " | Salah satu URL unduhan paket mengembalikan 404."
+    elif "node-gyp" in joined and "Could not find any Python" in joined:
+        text += " | Build native gagal: Python/Build Tools tidak tersedia untuk kompilasi dari source."
+    return text or "output package manager tidak memuat baris error yang dikenal; lihat Console untuk output lengkap"
+
+
 def deps_progress_payload(
     runtime: str,
     done: int,
@@ -399,7 +517,10 @@ def deps_progress_payload(
     eta_s: float | None = None
     if total is not None and done > total:
         done = total
-    if status == "installing":
+    if status in {"preparing", "validating"}:
+        # Fase di antara instalasi: persen nyata terakhir (cap 99), tanpa ETA karangan.
+        percent = None if total is None else min(99, int(done * 100 / total)) if total else None
+    elif status == "installing":
         if total is not None and done > 0 and total > done and elapsed_s > 0:
             eta_s = round(elapsed_s / done * (total - done))
         percent = None if total is None else min(99, int(done * 100 / total)) if total else None
@@ -553,6 +674,9 @@ class KochRunner:
         self._log_queue: list[dict] = []
         self._shutdown = threading.Event()
         self._install_lock = threading.Lock()
+        self._output_tail: list[str] = []
+        self._node_version_cache: dict[str, str | None] = {}
+        self._node_selection_cache: dict[str, str | None] = {}
         self._bot_lock = threading.Lock()
         self._bot_proc: subprocess.Popen | None = None
         self._bot_status = "offline"
@@ -656,7 +780,18 @@ class KochRunner:
             self._shutdown.wait(3)
 
     # -- subprocess helpers --------------------------------------------------
-    def _run_stream(self, cmd: list[str], cwd: Path, timeout: float = 900, on_proc=None) -> int:
+    def _child_env(self) -> dict[str, str]:
+        """Env proses anak: cache browser persisten di akar data sesi."""
+        env = dict(os.environ)
+        try:
+            browser_root = self.project_dir.parent / "browser-cache"
+            env["PUPPETEER_CACHE_DIR"] = str(browser_root / "puppeteer")
+            env["PLAYWRIGHT_BROWSERS_PATH"] = str(browser_root / "playwright")
+        except Exception:
+            pass
+        return env
+
+    def _run_stream(self, cmd: list[str], cwd: Path, timeout: float = 900, on_proc=None, env=None) -> int:
         """Jalankan perintah dengan output streaming DAN deadline nyata.
 
         Deadline tidak boleh hanya diperiksa saat ada baris output: proses
@@ -667,6 +802,7 @@ class KochRunner:
         import queue as _queue
 
         self.emit("$ " + " ".join(cmd))
+        self._output_tail = []
         proc = subprocess.Popen(
             cmd,
             cwd=str(cwd),
@@ -676,6 +812,7 @@ class KochRunner:
             encoding="utf-8",
             errors="replace",
             bufsize=1,
+            env=env,
         )
         if on_proc is not None:
             try:
@@ -727,7 +864,11 @@ class KochRunner:
                     continue
             if item is None:
                 break
-            self.emit(item.rstrip("\n"), "stdout")
+            clean = item.rstrip("\n")
+            self._output_tail.append(clean)
+            if len(self._output_tail) > 120:
+                del self._output_tail[: len(self._output_tail) - 120]
+            self.emit(clean, "stdout")
         return proc.wait(timeout=30)
 
     @staticmethod
@@ -953,6 +1094,85 @@ class KochRunner:
             return base / "node_modules" / ".koch-state.json"
         return base / ".venv" / ".koch-state.json"
 
+    def _node_version_of(self, node_exe: str | None) -> str | None:
+        if not node_exe:
+            return None
+        if node_exe in self._node_version_cache:
+            return self._node_version_cache[node_exe]
+        version: str | None = None
+        try:
+            out = subprocess.run([node_exe, "--version"], capture_output=True, text=True, timeout=20)
+            parsed = parse_node_version(out.stdout or "")
+            if parsed is not None:
+                version = f"{parsed[0]}.{parsed[1]}.{parsed[2]}"
+        except Exception:
+            version = None
+        self._node_version_cache[node_exe] = version
+        return version
+
+    def _toolcache_node_candidates(self) -> list[tuple[tuple[int, int, int], Path]]:
+        """Node dari toolcache GitHub ((versi), node.exe), terurut naik."""
+        candidates: list[tuple[tuple[int, int, int], Path]] = []
+        roots: list[Path] = []
+        tool_cache = (os.environ.get("RUNNER_TOOL_CACHE") or "").strip()
+        if tool_cache:
+            roots.append(Path(tool_cache) / "node")
+        roots.append(Path(r"C:\hostedtoolcache\windows\node"))
+        for root in roots:
+            try:
+                if not root.is_dir():
+                    continue
+                for version_dir in root.iterdir():
+                    parsed = parse_node_version(version_dir.name)
+                    if parsed is None:
+                        continue
+                    for exe in (version_dir / "x64" / ("node.exe" if sys.platform.startswith("win") else "node"),):
+                        if exe.is_file():
+                            candidates.append((parsed, exe))
+            except OSError:
+                continue
+        candidates.sort(key=lambda item: item[0])
+        return candidates
+
+    def _select_node_executable(self, base: Path) -> str | None:
+        """Node yang dipakai project ini, memenuhi engines bila tersedia.
+
+        Runner GitHub menyediakan beberapa Node di toolcache tetapi PATH
+        default bisa lebih lama dari yang diminta project (mis. engines
+        >=22 sementara PATH masih Node 20) — prebuilt binary native
+        (tfjs-node/sharp/canvas) lalu 404/fallback-compile dan seluruh
+        npm ci gagal. Bila versi PATH tidak memenuhi minimum engines,
+        pilih Node toolcache tertinggi yang memenuhi.
+        """
+        cache_key = str(base)
+        if cache_key in self._node_selection_cache:
+            return self._node_selection_cache[cache_key]
+        selected = self._which("node")
+        minimum = engines_min_node_major(base)
+        if minimum is not None:
+            current = parse_node_version(self._node_version_of(selected) or "")
+            if current is None or current[0] < minimum:
+                satisfying = [
+                    (version, exe)
+                    for version, exe in self._toolcache_node_candidates()
+                    if version[0] >= minimum
+                ]
+                if satisfying:
+                    selected = str(satisfying[-1][1])
+        self._node_selection_cache[cache_key] = selected
+        return selected
+
+    def _pm_for_node(self, node_exe: str | None, pm: str) -> str | None:
+        """Executable package manager yang sebungkus dengan Node terpilih."""
+        if node_exe:
+            sibling = Path(node_exe).parent / (pm + ".cmd" if sys.platform.startswith("win") else pm)
+            if sibling.is_file():
+                return str(sibling)
+            plain = Path(node_exe).parent / pm
+            if plain.is_file():
+                return str(plain)
+        return self._pm_executable(pm)
+
     def _deps_state_matches(self, runtime: str, base: Path | None = None) -> bool:
         base = base or self.project_dir
         state_file = self._deps_state_file(runtime, base)
@@ -960,7 +1180,18 @@ class KochRunner:
             return False
         try:
             data = json.loads(state_file.read_text(encoding="utf-8"))
-            return data.get("hash") == deps_manifest_hash(base, runtime)
+            if data.get("hash") != deps_manifest_hash(base, runtime):
+                return False
+            if runtime == "node":
+                # node_modules hasil Node lain (major berbeda) tidak boleh
+                # dipakai ulang: ABI native bisa tidak cocok. State lama
+                # tanpa versi Node dianggap tidak cocok (instalasi ulang
+                # sekali) demi kebenaran.
+                recorded = data.get("node_version")
+                current = self._node_version_of(self._select_node_executable(base))
+                if not recorded or recorded != current:
+                    return False
+            return True
         except (ValueError, OSError):
             return False
 
@@ -969,10 +1200,11 @@ class KochRunner:
         state_file = self._deps_state_file(runtime, base)
         try:
             state_file.parent.mkdir(parents=True, exist_ok=True)
-            state_file.write_text(
-                json.dumps({"hash": deps_manifest_hash(base, runtime), "runtime": runtime}),
-                encoding="utf-8",
-            )
+            payload: dict = {"hash": deps_manifest_hash(base, runtime), "runtime": runtime}
+            if runtime == "node":
+                payload["node_version"] = self._node_version_of(self._select_node_executable(base))
+                payload["platform"] = sys.platform
+            state_file.write_text(json.dumps(payload), encoding="utf-8")
         except OSError:
             pass
 
@@ -1016,8 +1248,168 @@ class KochRunner:
                 best = name
         return best
 
+    def _npm_cache_dir(self) -> Path:
+        """Cache npm persisten di akar data sesi (ikut snapshot panel).
+
+        project_dir = C:\\KochengsdexData\\bot-project, jadi cache berada
+        di C:\\KochengsdexData\\npm-cache — termasuk sumber persistent
+        snapshot (bukan folder regenerable yang dibuang), sehingga
+        pergantian runner tidak mengunduh ulang semua tarball.
+        """
+        cache = self.project_dir.parent / "npm-cache"
+        try:
+            cache.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        return cache
+
+    def _validate_node_deps(
+        self, base: Path, node_exe: str | None, degraded: set[str] | None = None
+    ) -> tuple[str | None, list[str]]:
+        """Validasi dependency Node benar-benar dapat dipakai setelah instalasi.
+
+        Memeriksa setiap dependency langsung: direktori + package.json ada
+        di node_modules, dapat di-resolve, dan dapat di-require. Kegagalan
+        ESM murni (ERR_REQUIRE_ESM) bukan kegagalan — paket ESM valid.
+        Paket yang script instalasinya gagal di fase rebuild masuk daftar
+        `degraded`: kegagalan muatnya dilaporkan sebagai peringatan,
+        bukan kegagalan total (instalasi paket lain tetap sah).
+        Mengembalikan (error, warnings).
+        """
+        degraded = set(degraded or [])
+        if not node_exe:
+            return "Node.js tidak ditemukan untuk validasi dependency.", []
+        try:
+            manifest = json.loads((base / "package.json").read_text(encoding="utf-8", errors="ignore"))
+        except (ValueError, OSError) as exc:
+            return f"package.json tidak dapat dibaca untuk validasi: {exc}", []
+        deps: list[str] = []
+        for field in ("dependencies", "devDependencies"):
+            deps += [str(k) for k in (manifest.get(field) or {}).keys()]
+        if not deps:
+            return None, []
+        script = (
+            "const fs=require('fs'),path=require('path');\n"
+            "const base=process.argv[2]; const deps=JSON.parse(process.argv[3]);\n"
+            "const {createRequire}=require('module'); const req=createRequire(path.join(base,'package.json'));\n"
+            "const missing=[]; const loadErrors=[];\n"
+            "for(const dep of deps){const dir=path.join(base,'node_modules',...dep.split('/'));\n"
+            " if(!fs.existsSync(path.join(dir,'package.json'))){missing.push(dep);continue;}\n"
+            " let restricted=false;\n"
+            " try{req.resolve(dep);}catch(e){if(e.code==='ERR_PACKAGE_PATH_NOT_EXPORTED'){restricted=true;}else{missing.push(dep);continue;}}\n"
+            " if(!restricted){try{req(dep);}catch(e){if(e.code==='ERR_REQUIRE_ESM'){}else{loadErrors.push(dep+': '+(e.code||'')+' '+String(e.message||e).split('\\n')[0]);}}}}\n"
+            "console.log('VALIDATION_JSON '+JSON.stringify({missing,loadErrors}));\n"
+        )
+        script_path = Path(self.config.get("config_dir") or ".") / "validate-deps.js"
+        try:
+            script_path.parent.mkdir(parents=True, exist_ok=True)
+            script_path.write_text(script, encoding="utf-8")
+            out = subprocess.run(
+                [node_exe, str(script_path), str(base), json.dumps(deps)],
+                cwd=str(base), capture_output=True, text=True, timeout=300,
+            )
+        except Exception as exc:
+            return f"Validasi dependency gagal dijalankan: {exc}", []
+        result_line = None
+        for line in (out.stdout or "").splitlines():
+            if line.startswith("VALIDATION_JSON "):
+                result_line = line[len("VALIDATION_JSON "):]
+        if result_line is None:
+            snippet = ((out.stderr or "") + (out.stdout or "")).strip().splitlines()
+            return "Validasi dependency tidak menghasilkan laporan: " + (snippet[-1][:300] if snippet else f"exit {out.returncode}"), []
+        try:
+            report = json.loads(result_line)
+        except ValueError:
+            return "Laporan validasi dependency rusak.", []
+        missing = report.get("missing") or []
+        load_errors = report.get("loadErrors") or []
+        hard_load_errors = [e for e in load_errors if e.split(":", 1)[0] not in degraded]
+        warnings = [e for e in load_errors if e.split(":", 1)[0] in degraded]
+        if missing:
+            return "Dependency tidak ditemukan di node_modules setelah instalasi: " + ", ".join(missing[:12]), warnings
+        if hard_load_errors:
+            return "Dependency gagal dimuat setelah instalasi: " + "; ".join(hard_load_errors[:6]), warnings
+        self.emit(f"Validasi dependency lolos ({len(deps)} dependency langsung dapat dimuat).")
+        return None, warnings
+
+    def _packages_with_install_scripts(self, base: Path) -> list[str]:
+        """Nama paket top-level yang memiliki lifecycle install script."""
+        lock = base / "package-lock.json"
+        if not lock.is_file():
+            lock = base / "npm-shrinkwrap.json"
+        names: list[str] = []
+        if lock.is_file():
+            try:
+                data = json.loads(lock.read_text(encoding="utf-8", errors="ignore"))
+                seen_names: set[str] = set()
+                for key, meta in (data.get("packages") or {}).items():
+                    if not key.startswith("node_modules/") or not isinstance(meta, dict) or not meta.get("hasInstallScript"):
+                        continue
+                    # Semua tingkat tree: paket nested (node_modules/a/node_modules/b)
+                    # yang script-nya dilewati fase 1 tetap harus di-rebuild walau
+                    # namanya sudah muncul sebagai top-level — npm rebuild <nama>
+                    # menangani instance bernama sama di seluruh tree.
+                    tail = key.rsplit("node_modules/", 1)[-1].strip("/")
+                    if tail and tail not in seen_names:
+                        seen_names.add(tail)
+                        names.append(tail)
+                return names
+            except (ValueError, OSError):
+                pass
+        # Fallback tanpa lockfile: pindai package.json top-level terpasang.
+        root = base / "node_modules"
+        try:
+            entries = list(root.iterdir()) if root.is_dir() else []
+        except OSError:
+            return names
+        for entry in entries:
+            candidates = [entry] if not entry.name.startswith("@") else []
+            if entry.name.startswith("@"):
+                try:
+                    candidates = [s for s in entry.iterdir() if s.is_dir()]
+                except OSError:
+                    candidates = []
+            for cand in candidates:
+                pkg_file = cand / "package.json"
+                if not pkg_file.is_file():
+                    continue
+                try:
+                    meta = json.loads(pkg_file.read_text(encoding="utf-8", errors="ignore"))
+                except (ValueError, OSError):
+                    continue
+                scripts = meta.get("scripts") or {}
+                if any(k in scripts for k in ("preinstall", "install", "postinstall")):
+                    names.append(cand.name if cand.parent == root else f"{cand.parent.name}/{cand.name}")
+        return names
+
+    def _emit_deps_final(
+        self,
+        runtime: str,
+        base: Path,
+        status: str,
+        *,
+        started: float,
+        exit_code: int | None = None,
+        error: str | None = None,
+        current: str | None = None,
+    ) -> None:
+        total, _kind = _lockfile_total_packages(base, runtime)
+        self._emit_deps_progress(
+            deps_progress_payload(
+                runtime,
+                _done_package_count(base, runtime, _expected_package_names(base, runtime)),
+                total,
+                current,
+                max(0.0, time.monotonic() - started),
+                status,
+                exit_code=exit_code,
+                error=error,
+            )
+        )
+
     def _run_install_with_progress(
-        self, cmd: list[str], base: Path, runtime: str, timeout: float = 1800
+        self, cmd: list[str], base: Path, runtime: str, timeout: float = 1800, validator=None,
+        defer_final_success: bool = False, env=None,
     ) -> int:
         """Jalankan installer sambil men-stream progres nyata ke panel.
 
@@ -1082,35 +1474,54 @@ class KochRunner:
         code: int | None = None
         failure: BaseException | None = None
         try:
-            code = self._run_stream(cmd, base, timeout=timeout, on_proc=_on_proc)
+            code = self._run_stream(cmd, base, timeout=timeout, on_proc=_on_proc, env=env)
         except BaseException as exc:  # timeout/interrupted dll: tetap laporkan akhir yang jujur
             failure = exc
         watcher.join(timeout=6)
         elapsed = time.monotonic() - started
         final_done = _done_package_count(base, runtime, expected)
+        if failure is None and code == 0 and validator is not None:
+            # Fase validating terpisah: sukses TIDAK dinyatakan sebelum
+            # dependency terbukti dapat dimuat (bukan sekadar folder ada).
+            self._emit_deps_progress(
+                deps_progress_payload(runtime, final_done, total, None, elapsed, "validating")
+            )
+            try:
+                validation_error = validator()
+            except Exception as exc:  # validator tidak boleh meledak tanpa status
+                validation_error = f"Validasi dependency gagal: {exc}"
+            if validation_error:
+                failure = RuntimeError(validation_error)
         if isinstance(failure, InterruptedError):
             status = "interrupted"
         elif failure is None and code == 0:
             status = "success"
         else:
             status = "failed"
+        # Status terminal tidak pernah membawa "paket saat ini": nama paket
+        # terakhir yang basi tidak boleh tampil seolah instalasi berjalan.
         final_current = None
-        if status == "installing":
-            final_current = None
-        elif status == "success":
-            final_current = self._newest_package_name(base, runtime, sorted(_installed_package_names(base, runtime) - initial) or [])
-        self._emit_deps_progress(
-            deps_progress_payload(
-                runtime,
-                final_done,
-                total,
-                final_current,
-                elapsed,
-                status,
-                exit_code=int(code) if code is not None else None,
-                error=str(failure) if failure is not None else None,
+        # defer_final_success: pemanggil menjalankan fase lanjutan
+        # (rebuild script/validasi) dan menulis status akhir sendiri;
+        # payload sukses di sini akan berbohong bila fase lanjutan belum
+        # berjalan. Kegagalan tetap dilaporkan di sini.
+        if not (defer_final_success and status == "success"):
+            self._emit_deps_progress(
+                deps_progress_payload(
+                    runtime,
+                    final_done,
+                    total,
+                    final_current,
+                    elapsed,
+                    status,
+                    exit_code=int(code) if code is not None else None,
+                    error=(
+                        str(failure)
+                        if failure is not None
+                        else (summarize_install_failure(self._output_tail) if code not in (0, None) else None)
+                    ),
+                )
             )
-        )
         if failure is not None:
             raise failure
         assert code is not None
@@ -1142,31 +1553,211 @@ class KochRunner:
                 self.emit("Dependency sudah tersedia. Melewati instalasi module.")
                 return
             self.emit("Dependency belum lengkap atau berubah. Memeriksa instalasi...")
-            pm_exe = self._pm_executable(pm)
+            node_exe = self._select_node_executable(base)
+            node_version = self._node_version_of(node_exe)
+            min_major = engines_min_node_major(base)
+            if node_exe:
+                self.emit(
+                    f"Node {node_version or '(versi tak terbaca)'} digunakan"
+                    + (f" (package.json mensyaratkan >= {min_major})" if min_major else "")
+                    + "."
+                )
+            pm_exe = self._pm_for_node(node_exe, pm)
             if pm == "pnpm" and not pm_exe:
-                pm, pm_exe = "npm", self._pm_executable("npm")
+                pm, pm_exe = "npm", self._pm_for_node(node_exe, "npm")
             if pm == "yarn" and not pm_exe:
-                pm, pm_exe = "npm", self._pm_executable("npm")
+                pm, pm_exe = "npm", self._pm_for_node(node_exe, "npm")
             if not pm_exe:
                 raise RuntimeError(f"Package manager {pm} tidak ditemukan di PATH runner.")
+            npm_flags: list[str] = []
+            if pm == "npm":
+                # Cache persisten sesi + reuse offline: tarball yang sudah
+                # ada di cache tidak diunduh ulang; audit/fund dimatikan
+                # agar tidak membuang waktu jaringan yang tidak relevan
+                # dengan keberhasilan instalasi.
+                npm_flags = [
+                    "--prefer-offline",
+                    "--no-audit",
+                    "--no-fund",
+                    "--cache",
+                    str(self._npm_cache_dir()),
+                    "--fetch-retries=3",
+                    "--fetch-retry-mintimeout=5000",
+                    "--fetch-retry-maxtimeout=60000",
+                ]
+            if pm == "npm" and lockfile and lockfile_in_sync(base) is False:
+                # Pemulihan TERKONTROL untuk lockfile tidak selaras:
+                # hanya package-lock.json yang diselaraskan dari
+                # package.json (npm mempertahankan versi terkunci sebisa
+                # mungkin), lalu npm ci berjalan seperti biasa. Lockfile
+                # tidak pernah dihapus dan tidak ada fallback instalasi
+                # buta.
+                self.emit(
+                    "package-lock.json tidak selaras dengan package.json. Menyelaraskan lockfile terlebih dahulu "
+                    "(npm install --package-lock-only) sebelum npm ci..."
+                )
+                total_pre, _kind_pre = _lockfile_total_packages(base, "node")
+                self._emit_deps_progress(
+                    deps_progress_payload(
+                        "node",
+                        _done_package_count(base, "node", None),
+                        total_pre,
+                        "menyelaraskan package-lock.json",
+                        0,
+                        "preparing",
+                    )
+                )
+                regen_cmd = [pm_exe, "install", "--package-lock-only", "--ignore-scripts"] + npm_flags
+                try:
+                    regen_code = self._run_stream(regen_cmd, base, timeout=900)
+                except InterruptedError as exc:
+                    self._emit_deps_final("node", base, "interrupted", started=time.monotonic(), error=str(exc))
+                    raise
+                except TimeoutError as exc:
+                    msg = f"Penyelarasan package-lock.json timeout: {exc}"
+                    self._emit_deps_final("node", base, "failed", started=time.monotonic(), error=msg)
+                    raise RuntimeError(msg) from exc
+                if regen_code != 0:
+                    raise RuntimeError(
+                        "Penyelarasan package-lock.json gagal dengan exit code "
+                        f"{regen_code}: {summarize_install_failure(self._output_tail)}"
+                    )
+                self.emit("package-lock.json selaras kembali dengan package.json.")
             if pm == "npm" and lockfile:
-                cmd = [pm_exe, "ci"]
+                base_cmd = [pm_exe, "ci"]
                 label = "npm ci"
             elif pm == "pnpm":
-                cmd = [pm_exe, "install"] + (["--frozen-lockfile"] if lockfile else [])
+                base_cmd = [pm_exe, "install", "--prefer-offline"] + (["--frozen-lockfile"] if lockfile else [])
                 label = "pnpm install"
             elif pm == "yarn":
-                cmd = [pm_exe, "install"] + (["--frozen-lockfile"] if lockfile else [])
+                base_cmd = [pm_exe, "install"] + (["--frozen-lockfile"] if lockfile else [])
                 label = "yarn install"
             else:
-                cmd = [pm_exe, "install"]
+                base_cmd = [pm_exe, "install"]
                 label = "npm install"
-            self.emit(f"Menginstal dependency menggunakan {label}...")
-            code = self._run_install_with_progress(cmd, base, "node")
+            # Instalasi dua fase:
+            #  1) unduh & ekstrak semua paket TANPA menjalankan lifecycle
+            #     script (--ignore-scripts). Satu script yang gagal total
+            #     (mis. node-pre-gyp tfjs-node: prebuilt Windows tidak
+            #     diterbitkan + butuh Visual Studio) tidak lagi membunuh
+            #     seluruh npm ci.
+            #  2) jalankan script instalasi per paket yang benar-benar
+            #     membutuhkannya (lockfile hasInstallScript) melalui
+            #     `rebuild <nama>`; kegagalan satu paket dicatat sebagai
+            #     degradasi terbuka, bukan kegagalan total.
+            # Toolcache registry menolak dua proses npm pada direktori
+            # yang sama (lock _install_lock di ensure_deps).
+            child_env = self._child_env()
+            install_started = time.monotonic()
+            self.emit(f"Menginstal dependency menggunakan {label} (fase 1/2: unduh paket)...")
+            cmd = base_cmd + ["--ignore-scripts"] + (npm_flags if pm == "npm" else [])
+            try:
+                code = self._run_install_with_progress(
+                    cmd, base, "node", defer_final_success=True, env=child_env
+                )
+            except InterruptedError as exc:
+                self._emit_deps_final("node", base, "interrupted", started=install_started, error=str(exc))
+                raise
             if code != 0:
-                raise RuntimeError(f"{label} gagal dengan exit code {code}.")
+                raise RuntimeError(
+                    f"{label} gagal dengan exit code {code}: {summarize_install_failure(self._output_tail)}"
+                )
+            degraded: dict[str, str] = {}
+            if pm in {"npm", "pnpm"}:
+                script_packages = self._packages_with_install_scripts(base)
+                self.emit(
+                    f"Fase 2/2: menjalankan script instalasi untuk {len(script_packages)} paket..."
+                    if script_packages
+                    else "Fase 2/2: tidak ada paket yang membutuhkan script instalasi."
+                )
+                for name in script_packages:
+                    self._emit_deps_progress(
+                        deps_progress_payload(
+                            "node",
+                            _done_package_count(base, "node", None),
+                            _lockfile_total_packages(base, "node")[0],
+                            name,
+                            time.monotonic() - install_started,
+                            "installing",
+                        )
+                    )
+                    rebuild_cmd = [pm_exe, "rebuild", name] + (npm_flags if pm == "npm" else [])
+                    try:
+                        rcode = self._run_stream(rebuild_cmd, base, timeout=900, env=child_env)
+                    except InterruptedError as exc:
+                        self._emit_deps_final(
+                            "node", base, "interrupted", started=install_started, error=str(exc), current=name
+                        )
+                        raise
+                    except TimeoutError as exc:
+                        degraded[name] = f"{name}: timeout script instalasi ({exc})"
+                        self.emit(f"Script instalasi {name} timeout; paket ditandai terdegradasi.", "stderr")
+                        continue
+                    except Exception as exc:  # proses gagal spawn dsb: degradasi, bukan status menggantung
+                        degraded[name] = f"{name}: {type(exc).__name__}: {exc}"
+                        self.emit(f"Script instalasi {name} gagal dijalankan; paket ditandai terdegradasi.", "stderr")
+                        continue
+                    if rcode != 0:
+                        summary = summarize_install_failure(self._output_tail)
+                        hint = ""
+                        joined_tail = "\n".join(self._output_tail)
+                        if "Visual Studio" in joined_tail or "Pre-built binaries not installable" in joined_tail:
+                            hint = " (butuh Visual Studio Build Tools yang tidak tersedia di runner, atau prebuilt Windows tidak diterbitkan)"
+                        degraded[name] = f"{name}: {summary}{hint}"
+                        self.emit(f"Script instalasi {name} gagal (exit {rcode}); paket ditandai terdegradasi.", "stderr")
+                # Script lifecycle project itu sendiri (install/prepare).
+                try:
+                    root_scripts = json.loads((base / "package.json").read_text(encoding="utf-8", errors="ignore")).get("scripts") or {}
+                except (ValueError, OSError):
+                    root_scripts = {}
+                for script_name in ("preinstall", "install", "prepare"):
+                    if script_name not in root_scripts:
+                        continue
+                    try:
+                        rcode = self._run_stream([pm_exe, "run", script_name], base, timeout=900, env=child_env)
+                    except InterruptedError as exc:
+                        self._emit_deps_final(
+                            "node", base, "interrupted", started=install_started, error=str(exc)
+                        )
+                        raise
+                    except TimeoutError as exc:
+                        degraded[f"<root> {script_name}"] = str(exc)
+                        continue
+                    except Exception as exc:
+                        degraded[f"<root> {script_name}"] = f"{type(exc).__name__}: {exc}"
+                        continue
+                    if rcode != 0:
+                        degraded[f"<root> {script_name}"] = summarize_install_failure(self._output_tail)
+            elif pm == "yarn":
+                self.emit("Package manager yarn: fase script per-paket dilewati (dukungan rebuild per-paket tidak tersedia).", "stderr")
+            # Fase validasi: dependency harus benar-benar dapat dimuat.
+            total_now, _kind_now = _lockfile_total_packages(base, "node")
+            self._emit_deps_progress(
+                deps_progress_payload(
+                    "node",
+                    _done_package_count(base, "node", None),
+                    total_now,
+                    None,
+                    time.monotonic() - install_started,
+                    "validating",
+                )
+            )
+            validation_error, load_warnings = self._validate_node_deps(base, node_exe, set(degraded))
+            warnings = list(degraded.values()) + load_warnings
+            if validation_error:
+                self._emit_deps_final(
+                    "node", base, "failed", started=install_started, exit_code=0, error=validation_error
+                )
+                raise RuntimeError(validation_error)
             self._write_deps_state("node", base)
-            self.emit("Dependency berhasil diinstal.")
+            warning_text = None
+            if warnings:
+                warning_text = "Dependency terdegradasi: " + "; ".join(warnings)[:420]
+                self.emit(f"Instalasi selesai dengan {len(warnings)} peringatan degradasi: {warning_text}", "stderr")
+            self._emit_deps_final(
+                "node", base, "success", started=install_started, exit_code=0, error=warning_text
+            )
+            self.emit("Dependency berhasil diinstal dan tervalidasi.")
             return
 
         # Python
@@ -1209,7 +1800,9 @@ class KochRunner:
         self.emit(f"Menginstal dependency menggunakan {label}...")
         code = self._run_install_with_progress(cmd, base, "python")
         if code != 0:
-            raise RuntimeError(f"{label} gagal dengan exit code {code}.")
+            raise RuntimeError(
+                f"{label} gagal dengan exit code {code}: {summarize_install_failure(self._output_tail)}"
+            )
         self._write_deps_state("python", base)
         self.emit("Dependency berhasil diinstal.")
 
@@ -1235,15 +1828,15 @@ class KochRunner:
                 "atau requirements.txt/main.py (Python) di File Manager, atau atur runtime di Konfigurasi."
             )
         if runtime == "node":
-            node = self._which("node")
+            base = effective_project_dir(self.project_dir, runtime_cfg, entry_cfg)
+            node = self._select_node_executable(base)
             if not node:
                 raise RuntimeError("Node.js tidak ditemukan di PATH runner.")
-            base = effective_project_dir(self.project_dir, runtime_cfg, entry_cfg)
             if not entry_cfg and package_start_script(base):
                 pm, _lock = detect_package_manager(base)
-                pm_exe = self._pm_executable(pm)
+                pm_exe = self._pm_for_node(node, pm)
                 if not pm_exe and pm != "npm":
-                    pm, pm_exe = "npm", self._pm_executable("npm")
+                    pm, pm_exe = "npm", self._pm_for_node(node, "npm")
                 if pm_exe:
                     self.emit(f"Script start ditemukan pada package.json; menggunakan '{pm} start'.")
                     return runtime, [pm_exe, "start"], base
@@ -1279,6 +1872,7 @@ class KochRunner:
                 encoding="utf-8",
                 errors="replace",
                 bufsize=1,
+                env=self._child_env(),
             )
             self._bot_proc = proc
             self._bot_runtime = runtime

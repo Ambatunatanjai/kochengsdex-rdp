@@ -1,5 +1,33 @@
 # Changelog
 
+## v3.3.0 - Two-phase npm install (ignore-scripts + per-package rebuild)
+
+- Root cause of `npm ci gagal dengan exit code 1` for projects containing
+  packages like `@tensorflow/tfjs-node`: the publisher ships no Windows
+  prebuilt binary (404 for every Node version), so npm falls back to a
+  source compile that needs Visual Studio Build Tools, which the
+  GitHub Windows runner image does not provide. One failing lifecycle
+  script aborted the entire install.
+- Installs now run in two phases: `npm ci --ignore-scripts` downloads and
+  extracts everything first, then lifecycle scripts are rebuilt per
+  package (`npm rebuild <name>`). A package whose script cannot succeed
+  on the runner is reported as degraded (with the first fatal npm error)
+  instead of failing the whole install.
+- Added a validating phase: after install, every direct dependency must
+  resolve and load (degraded packages are warnings, missing ones fail).
+- Lockfile/manifest mismatch is detected before installing and repaired
+  in a controlled way (`npm install --package-lock-only`); the lockfile
+  is never deleted and there is no blind `npm install` fallback.
+- The npm cache now lives in persistent session storage
+  (`C:\KochengsdexData\npm-cache`, restored/snapshotted with user data)
+  and installs use `--prefer-offline`; browser downloads are directed to
+  persistent caches as well.
+- Koch Runner selects a Node version satisfying the project's
+  `engines.node` from the runner toolcache when the PATH default is too
+  old, records the Node version in the dependency state file (mismatched
+  `node_modules` are reinstalled), and surfaces the first fatal npm
+  error lines instead of a bare exit code.
+
 ## v3.2.0 - Dependency install resilience
 
 - Fixed a session-killing failure in setup.ps1: recursive `Get-ChildItem`
