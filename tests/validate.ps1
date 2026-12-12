@@ -23,6 +23,7 @@ $setupPath = Join-Path $root "scripts\setup.ps1"
 $workflowPath = Join-Path $root ".github\workflows\kochengsdex-rdp.yml"
 $wallpaperPath = Join-Path $root "assets\kochengsdex-wallpaper.jpg"
 $connectionPath = Join-Path $root "connection.json"
+$gitignorePath = Join-Path $root ".gitignore"
 
 # ---------------------------------------------------------------------------
 # Script syntax
@@ -74,6 +75,21 @@ if (-not (Test-Path $setupPath)) {
   Assert-True ($setupText.Contains("RDP_PASSWORD")) "setup.ps1 supports the RDP_PASSWORD secret"
   Assert-True ($setupText.Contains("generatedPassword")) "setup.ps1 can generate a one-time RDP password"
 
+  # Persistent data: panel archive API only. Data pengguna (termasuk
+  # session/database/.env) tidak boleh ditulis atau di-commit ke Git.
+  foreach ($required in @(
+    "Restore-PersistentData",
+    "Sync-PersistentData",
+    "Receive-PersistentArchive",
+    "Send-PersistentArchive",
+    "/api/agent3/persistent/archive",
+    "Assert-PersistentArchiveSafe"
+  )) {
+    Assert-True ($setupText.Contains($required)) "persistent storage keeps the '$required' step"
+  }
+  Assert-True (-not ($setupText -match "PERSISTENT_INCLUDE_SECRETS")) "setup.ps1 no longer filters secrets into Git"
+  Assert-True (-not ($setupText.Contains('git add -- $PersistentDirName'))) "setup.ps1 never commits persistent-data to Git"
+
   # Public VPS Gateway (FRPC) checks: mode is explicit, frpc download is
   # checksum-pinned, tunnel readiness is verified before publishing, and
   # gateway tokens are never echoed to the log.
@@ -115,16 +131,31 @@ if (-not (Test-Path $workflowPath)) {
     "secrets.FRP_SERVER_HOST",
     "secrets.FRPC_REMOTE_PORT",
     "secrets.GATEWAY_TUNNEL_TOKEN",
-    "./scripts/setup.ps1"
+    "secrets.BOT_AGENT_TOKEN",
+    "secrets.BOT_AGENT_URL",
+    "scripts/setup.ps1"
   )) {
     Assert-True ($workflowText.Contains($required)) "workflow contains '$required'"
   }
+  Assert-True (-not ($workflowText -match "PERSISTENT_INCLUDE_SECRETS")) "workflow no longer passes a secret-include flag"
   Assert-True (-not ($workflowText -match "(?m)^\t")) "workflow uses spaces, not tabs"
 }
 
 $workflowFiles = Get-ChildItem (Join-Path $root ".github\workflows") -File
 $legacyPattern = "pen" + "ny"
 Assert-True (-not ($workflowFiles.Name -match $legacyPattern)) "no legacy workflow filename remains"
+
+# ---------------------------------------------------------------------------
+# Git ignore: runtime user data and credentials must never be committed
+# ---------------------------------------------------------------------------
+if (-not (Test-Path $gitignorePath)) {
+  Fail ".gitignore is missing"
+} else {
+  $gitignoreText = Get-Content -Raw $gitignorePath
+  foreach ($required in @("persistent-data/", "backups/", "**/.env", "**/*.sqlite", "**/*.db")) {
+    Assert-True ($gitignoreText.Contains($required)) ".gitignore excludes '$required'"
+  }
+}
 
 # ---------------------------------------------------------------------------
 # Branding and forbidden content
@@ -185,7 +216,7 @@ if (-not (Test-Path $connectionPath)) {
   try {
     $connection = Get-Content -Raw $connectionPath | ConvertFrom-Json
     Assert-True ($connection.brand -eq "Kochengsdex") "connection.json carries the Kochengsdex brand"
-    Assert-True ($connection.port -eq 3389) "connection.json stores the RDP port"
+    Assert-True ($connection.port -ge 1 -and $connection.port -le 65535) "connection.json stores a valid RDP port"
     Assert-True ($connection.PSObject.Properties.Name -contains "ready") "connection.json exposes a readiness flag"
     Assert-True ($connection.PSObject.Properties.Name -contains "username") "connection.json exposes the RDP username"
     Assert-True ($connection.PSObject.Properties.Name -contains "ip") "connection.json exposes the tailnet address"

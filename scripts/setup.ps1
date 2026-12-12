@@ -41,17 +41,18 @@ Write-Host "[Kochengsdex] Workspace : $(if ($WorkspaceCandidate) { $WorkspaceCan
 Write-Host "[Kochengsdex] Script dir: $PSScriptRoot"
 Write-Host "[Kochengsdex] Repo root : $RepoRoot"
 
-# Persistent data: runner bersifat ephemeral, jadi data kerja disimpan
-# sebagai file di persistent-data/ pada repository milik pengguna sendiri.
-# Folder ini di-restore sebelum sesi dinyatakan siap dan di-snapshot
-# berkala selama sesi berjalan. Karena data melekat pada repository,
-# data tetap tersedia pada sesi/IP berikutnya.
+# Persistent data: runner GitHub Actions bersifat ephemeral. Data kerja
+# disimpan sebagai SATU arsip zip di storage panel (BUKAN repository Git)
+# lalu diunduh/diunggah lewat API agent yang terautentikasi token sesi.
+# Data pribadi, session, database, dan konfigurasi runtime tidak pernah
+# masuk commit sehingga GitHub Secret Scanning / push protection tidak
+# dapat memblokir sesi, dan data pengguna tidak terekspos di repository.
 $PersistentDirName   = "persistent-data"
 $PersistentRoot      = Join-Path $RepoRoot $PersistentDirName
 $PersistentEnabled   = ($env:PERSISTENT_ENABLED -eq "1")
 # Auto Restore terpisah dari snapshot: secret tidak ada (sesi lama)
 # berarti perilaku lama (restore bila persistent aktif); "0" eksplisit
-# menonaktifkan restore tanpa menghapus/mengubah snapshot yang ada.
+# menonaktifkan restore tanpa menghapus/mengubah arsip yang ada.
 $PersistentRestoreEnabled = ($env:PERSISTENT_RESTORE_ENABLED -ne "0")
 $PersistentMaxMB     = 100
 $parsedMaxMB = 0
@@ -64,6 +65,20 @@ $PersistentSyncMin   = 5
 $parsedSyncMin = 0
 if ([int]::TryParse($env:PERSISTENT_SYNC_MINUTES, [ref]$parsedSyncMin) -and $parsedSyncMin -gt 0) {
   $PersistentSyncMin = [Math]::Min([Math]::Max($parsedSyncMin, 1), 60)
+}
+$PersistentPanelUrl    = ([string]$env:BOT_AGENT_URL).Trim().TrimEnd("/")
+$PersistentAgentToken  = ([string]$env:BOT_AGENT_TOKEN).Trim()
+$PersistentApiReady    = (-not [string]::IsNullOrWhiteSpace($PersistentPanelUrl)) -and (-not [string]::IsNullOrWhiteSpace($PersistentAgentToken))
+$script:PersistentFingerprint = $null
+$script:PersistentLastSync = $null
+$script:PersistentRestoredFiles = 0
+$script:PersistentRestoredBytes = [long]0
+
+if (-not ("System.IO.Compression.ZipFile" -as [type])) {
+  Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
+}
+if ($PersistentEnabled -and -not $PersistentApiReady) {
+  Write-Host "    WARNING: persistent storage is enabled but BOT_AGENT_URL/BOT_AGENT_TOKEN are missing; no panel archive can be restored or saved this session." -ForegroundColor Yellow
 }
 
 # Metode koneksi sesi. Nilai selain "gateway" selalu berarti Tailscale
@@ -152,7 +167,76 @@ function Get-PersistentFingerprint {
   return "$count|$latestTicks"
 }
 
-$script:PersistentIncludeSecrets = ($env:PERSISTENT_INCLUDE_SECRETS -eq "1")
+function Get-PersistentTempRoot {
+  if (-not [string]::IsNullOrWhiteSpace($env:RUNNER_TEMP)) { return $env:RUNNER_TEMP }
+  if (-not [string]::IsNullOrWhiteSpace($env:TEMP)) { return $env:TEMP }
+  return [System.IO.Path]::GetTempPath()
+}
+
+function Get-PersistentApiHeaders {
+  return @{
+    "X-Agent-Token"       = $PersistentAgentToken
+    "X-Agent-Instance-Id" = [string]$env:GITHUB_RUN_ID
+  }
+}
+
+function Get-HttpStatusCode {
+  param($ErrorRecord)
+  try {
+    $response = $ErrorRecord.Exception.Response
+    if ($null -ne $response -and $null -ne $response.StatusCode) {
+      return [int]$response.StatusCode
+    }
+  } catch { }
+  return 0
+}
+
+function Receive-PersistentArchive {
+  param([string]$Destination)
+  $uri = $PersistentPanelUrl + "/api/agent3/persistent/archive"
+  try {
+    Invoke-WebRequest -Uri $uri -Headers (Get-PersistentApiHeaders) -OutFile $Destination `
+      -TimeoutSec 600 -UseBasicParsing -ErrorAction Stop | Out-Null
+    return $true
+  } catch {
+    $code = Get-HttpStatusCode $_
+    if ($code -eq 404) { return $false }
+    throw
+  }
+}
+
+function Send-PersistentArchive {
+  param([string]$SourcePath)
+  $uri = $PersistentPanelUrl + "/api/agent3/persistent/archive"
+  return Invoke-RestMethod -Method Post -Uri $uri -Headers (Get-PersistentApiHeaders) `
+    -InFile $SourcePath -ContentType "application/zip" -TimeoutSec 600 -ErrorAction Stop
+}
+
+function Assert-PersistentArchiveSafe {
+  param([string]$ZipPath)
+  $archive = $null
+  try {
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+    $count = 0
+    foreach ($entry in $archive.Entries) {
+      $name = ([string]$entry.FullName).Replace("\", "/")
+      if ([string]::IsNullOrWhiteSpace($name) -or $name.EndsWith("/")) { continue }
+      if ($name.StartsWith("/") -or $name -match "^[A-Za-z]:") {
+        throw "archive contains an absolute path: $name"
+      }
+      $segments = @($name.Split("/") | Where-Object { $_ -ne "" -and $_ -ne "." })
+      if ($segments -contains "..") { throw "archive contains a traversal path: $name" }
+      if (-not $name.StartsWith($PersistentDirName + "/")) {
+        throw "archive entry is outside $PersistentDirName/: $name"
+      }
+      $count++
+    }
+    if ($count -eq 0) { throw "archive contains no files" }
+    return $count
+  } finally {
+    if ($archive) { $archive.Dispose() }
+  }
+}
 
 function Test-PersistentRegenerable {
   param([string]$Relative)
@@ -160,14 +244,6 @@ function Test-PersistentRegenerable {
   foreach ($segment in $segments) {
     if ($segment -in @("node_modules", ".venv", "__pycache__", ".cache")) { return $true }
   }
-  return $false
-}
-
-function Test-PersistentSecretFile {
-  param([string]$FileName)
-  if ($FileName -match '^\.env($|\.)') { return $true }
-  if ($FileName -match '(^id_rsa|id_ed25519|\.(pem|key|p12|pfx)$)') { return $true }
-  if ($FileName -match '(?i)(secret|credential)') { return $true }
   return $false
 }
 
@@ -191,14 +267,16 @@ function Test-PersistentImportant {
 
 function Sync-PersistentData {
   if (-not $PersistentEnabled) { return }
+  if (-not $PersistentApiReady) { return }
   try {
-    Write-Step "Saving persistent data to the repository"
+    Write-Step "Saving persistent data to panel storage"
     $candidates = New-Object System.Collections.Generic.List[object]
     $anySourceExists = $false
     foreach ($source in (Get-PersistentSources)) {
-      if (-not (Test-Path $source.Path)) { continue }
+      if (-not (Test-Path -LiteralPath $source.Path)) { continue }
       $anySourceExists = $true
-      foreach ($file in (Get-ChildItem -Path $source.Path -Recurse -File -Force -ErrorAction SilentlyContinue)) {
+      foreach ($file in @(Get-ChildItem -Path $source.Path -Recurse -File -Force -ErrorAction SilentlyContinue)) {
+        if ($null -eq $file) { continue }
         if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
         $relative = $file.FullName.Substring($source.Path.Length).TrimStart("\")
         if (Test-PersistentRegenerable $relative) { continue }
@@ -210,13 +288,13 @@ function Sync-PersistentData {
       }
     }
     if (-not $anySourceExists) {
-      Write-Host "    WARNING: persistent snapshot SKIPPED - no persistent source folders exist (sources under C:\KochengsdexData and the user profiles). Existing snapshot in the repository is left untouched." -ForegroundColor Yellow
+      Write-Host "    WARNING: persistent snapshot SKIPPED - no persistent source folders exist (sources under C:\KochengsdexData and the user profiles). Existing panel archive is left untouched." -ForegroundColor Yellow
       return
     }
     # Seleksi berprioritas tier: penting (tier 1) selalu lebih dulu;
     # di dalam tier urut terkecil->terbesar sampai batas total. File yang
     # dilewati karena batas dilaporkan dengan nama + alasannya, terutama
-    # file penting — tidak ada yang dilewati diam-diam.
+    # file penting - tidak ada yang dilewati diam-diam.
     $selected = @()
     $total = [long]0
     $skippedCapImportant = New-Object System.Collections.Generic.List[string]
@@ -224,11 +302,9 @@ function Sync-PersistentData {
     $skippedCapOther = 0
     $skippedCapOtherBytes = [long]0
     $skippedBigOther = 0
-    $skippedSecret = 0
     $ordered = @($candidates | Where-Object { $_.Important } | Sort-Object Length) + @($candidates | Where-Object { -not $_.Important } | Sort-Object Length)
     foreach ($candidate in $ordered) {
       $label = "$($candidate.Source)/$($candidate.Relative)"
-      if (-not $script:PersistentIncludeSecrets -and (Test-PersistentSecretFile ([IO.Path]::GetFileName($candidate.Relative)))) { $skippedSecret++; continue }
       if ($candidate.Length -gt $PersistentFileMax) {
         if ($candidate.Important) { $skippedBigImportant.Add($label) } else { $skippedBigOther++ }
         continue
@@ -240,63 +316,70 @@ function Sync-PersistentData {
       $selected += $candidate
       $total += $candidate.Length
     }
-    # Salin ke staging dulu. Kegagalan satu file (terkunci/path terlalu
-    # panjang/dll) dilaporkan per file dan snapshot lama TIDAK diubah —
-    # tidak ada klaim sukses palsu dan tidak ada data yang hilang.
-    $stagingRoot = Join-Path $RepoRoot ".persistent-staging-$PID"
-    $backupRoot = Join-Path $RepoRoot ".persistent-old-$PID"
-    if (Test-Path $stagingRoot) { Remove-Item -Path $stagingRoot -Recurse -Force -ErrorAction SilentlyContinue }
-    if (Test-Path $backupRoot) { Remove-Item -Path $backupRoot -Recurse -Force -ErrorAction SilentlyContinue }
+    # Staging + zip dilakukan di folder temp runner, BUKAN di repository,
+    # agar tidak pernah ada file data pengguna yang ikut ter-commit.
+    $tempRoot = Get-PersistentTempRoot
+    $stagingParent = Join-Path $tempRoot "persistent-stage-$PID"
+    $stagingRoot = Join-Path $stagingParent $PersistentDirName
+    $zipPath = Join-Path $tempRoot "persistent-upload-$PID.zip"
+    if (Test-Path -LiteralPath $stagingParent) { Remove-Item -Path $stagingParent -Recurse -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $zipPath) { Remove-Item -Path $zipPath -Force -ErrorAction SilentlyContinue }
     New-Item -ItemType Directory -Path $stagingRoot -Force | Out-Null
     $copyFailures = New-Object System.Collections.Generic.List[string]
     foreach ($item in $selected) {
       $destination = Join-Path (Join-Path $stagingRoot $item.Source) $item.Relative
       $folder = Split-Path -Parent $destination
       try {
-        if (-not (Test-Path $folder)) { New-Item -ItemType Directory -Path $folder -Force | Out-Null }
+        if (-not (Test-Path -LiteralPath $folder)) { New-Item -ItemType Directory -Path $folder -Force | Out-Null }
         Copy-Item -LiteralPath $item.FullName -Destination $destination -Force -ErrorAction Stop
       } catch {
         $copyFailures.Add("$($item.Source)/$($item.Relative): $($_.Exception.Message)")
       }
     }
     if ($copyFailures.Count -gt 0) {
-      Remove-Item -Path $stagingRoot -Recurse -Force -ErrorAction SilentlyContinue
-      Write-Host "    WARNING: persistent snapshot FAILED for $($copyFailures.Count) file(s); existing snapshot in the repository was left untouched. Failed files:" -ForegroundColor Yellow
+      Remove-Item -Path $stagingParent -Recurse -Force -ErrorAction SilentlyContinue
+      Write-Host "    WARNING: persistent snapshot FAILED for $($copyFailures.Count) file(s); existing panel archive was left untouched. Failed files:" -ForegroundColor Yellow
       foreach ($failure in ($copyFailures | Select-Object -First 20)) { Write-Host "      - $failure" -ForegroundColor Yellow }
       if ($copyFailures.Count -gt 20) { Write-Host "      ... and $($copyFailures.Count - 20) more" -ForegroundColor Yellow }
       return
     }
-    # Swap atomik-ish: staging -> persistent-data, lama dibuang setelah sukses.
-    $swapped = $false
     try {
-      if (Test-Path $PersistentRoot) { Move-Item -LiteralPath $PersistentRoot -Destination $backupRoot -Force -ErrorAction Stop }
-      Move-Item -LiteralPath $stagingRoot -Destination $PersistentRoot -Force -ErrorAction Stop
-      $swapped = $true
-      if (Test-Path $backupRoot) { Remove-Item -Path $backupRoot -Recurse -Force -ErrorAction SilentlyContinue }
-    } catch {
-      if (-not $swapped -and (Test-Path $backupRoot) -and -not (Test-Path $PersistentRoot)) {
-        Move-Item -LiteralPath $backupRoot -Destination $PersistentRoot -Force -ErrorAction SilentlyContinue
+      [System.IO.Compression.ZipFile]::CreateFromDirectory(
+        $stagingParent,
+        $zipPath,
+        [System.IO.Compression.CompressionLevel]::Optimal,
+        $false
+      )
+      $zipBytes = [long](Get-Item -LiteralPath $zipPath).Length
+      if ($zipBytes -gt ($PersistentMaxBytes + 4MB)) {
+        throw "compressed archive is $([Math]::Round($zipBytes / 1MB, 2)) MB, above the panel limit"
       }
-      if (Test-Path $stagingRoot) { Remove-Item -Path $stagingRoot -Recurse -Force -ErrorAction SilentlyContinue }
-      Write-Host "    WARNING: persistent snapshot swap failed and was rolled back: $($_.Exception.Message)" -ForegroundColor Yellow
+      $result = Send-PersistentArchive -SourcePath $zipPath
+      if (-not $result -or -not $result.ok) {
+        throw "panel rejected the persistent archive"
+      }
+    } catch {
+      Write-Host "    WARNING: persistent snapshot upload failed; previous panel archive was left untouched: $($_.Exception.Message)" -ForegroundColor Yellow
       return
+    } finally {
+      Remove-Item -Path $stagingParent -Recurse -Force -ErrorAction SilentlyContinue
+      Remove-Item -Path $zipPath -Force -ErrorAction SilentlyContinue
     }
-    Write-Ok "persistent snapshot: $($selected.Count) file(s), $([Math]::Round($total / 1MB, 2)) MB (limit $PersistentMaxMB MB)"
-    if ($skippedSecret -gt 0) {
-      Write-Host "    persistent snapshot: $skippedSecret secret-like file(s) excluded (set only on private repositories via PERSISTENT_INCLUDE_SECRETS); panel storage remains their source of truth." -ForegroundColor Yellow
+    # Snapshot lama di repository (jika ada dari versi sebelumnya) tidak
+    # dipakai lagi dan dihapus dari working tree agar tidak ikut ter-commit.
+    if (Test-Path -LiteralPath $PersistentRoot) {
+      Remove-Item -Path $PersistentRoot -Recurse -Force -ErrorAction SilentlyContinue
     }
+    Write-Ok "persistent snapshot uploaded: $($selected.Count) file(s), $([Math]::Round($total / 1MB, 2)) MB (limit $PersistentMaxMB MB)"
     foreach ($label in $skippedBigImportant) {
       Write-Host "    WARNING: important file NOT saved (larger than the $($PersistentFileMax / 1MB) MB per-file limit): $label" -ForegroundColor Yellow
     }
     foreach ($label in $skippedCapImportant) {
-      Write-Host "    WARNING: important file NOT saved (snapshot size limit $($PersistentMaxMB) MB reached): $label" -ForegroundColor Yellow
+      Write-Host "    WARNING: important file NOT saved (snapshot size limit $PersistentMaxMB MB reached): $label" -ForegroundColor Yellow
     }
     if ($skippedCapOther -gt 0 -or $skippedBigOther -gt 0) {
       Write-Host "    WARNING: snapshot incomplete - skipped $skippedCapOther ordinary file(s) ($([Math]::Round($skippedCapOtherBytes / 1MB, 2)) MB) over the total limit and $skippedBigOther oversized file(s). Raise PERSISTENT_MAX_MB if these files matter." -ForegroundColor Yellow
     }
-    Set-Location $RepoRoot
-    git add -- $PersistentDirName
-    Push-RepoChanges "${BrandName}: persistent data snapshot"
     $script:PersistentFingerprint = Get-PersistentFingerprint
     $script:PersistentLastSync = Get-Date
   } catch {
@@ -341,7 +424,8 @@ function Start-FrpcTunnel {
     $extractDir = Join-Path $env:TEMP "frp_extract_$FrpVersion"
     if (Test-Path $extractDir) { Remove-Item -Path $extractDir -Recurse -Force }
     Expand-Archive -Path $zip -DestinationPath $extractDir -Force
-    $downloaded = Get-ChildItem -Path $extractDir -Recurse -Filter "frpc.exe" | Select-Object -First 1
+    if (-not (Test-Path -LiteralPath $extractDir)) { throw "FRP archive extraction failed; $extractDir was not created." }
+    $downloaded = Get-ChildItem -Path $extractDir -Recurse -Filter "frpc.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $downloaded) { throw "frpc.exe was not found in the downloaded FRP archive." }
     Copy-Item -Path $downloaded.FullName -Destination $frpcExe -Force
     Write-Ok "frpc $FrpVersion downloaded and checksum verified"
@@ -649,35 +733,86 @@ function Restore-PersistentData {
   $script:PersistentRestoredFiles = 0
   $script:PersistentRestoredBytes = [long]0
   if (-not $PersistentEnabled) {
-    Write-Skip "persistent storage is disabled; saved data is left untouched in the repository."
+    Write-Skip "persistent storage is disabled; panel archive is left untouched."
     return
   }
   if (-not $PersistentRestoreEnabled) {
-    Write-Skip "auto-restore is disabled by the user; saved data stays in the repository and is not restored this session."
+    Write-Skip "auto-restore is disabled by the user; saved data stays in panel storage and is not restored this session."
     return
   }
-  if (-not (Test-Path $PersistentRoot)) {
-    Write-Skip "no persistent data found in the repository yet; starting fresh."
-    return
-  }
-  Write-Step "Restoring persistent data"
-  foreach ($source in (Get-PersistentSources)) {
-    $saved = Join-Path $PersistentRoot $source.Name
-    if (-not (Test-Path $saved)) { continue }
-    if (-not (Test-Path $source.Path)) {
-      New-Item -ItemType Directory -Path $source.Path -Force | Out-Null
+  $tempRoot = Get-PersistentTempRoot
+  $zipPath = Join-Path $tempRoot "persistent-restore-$PID.zip"
+  $extractRoot = Join-Path $tempRoot "persistent-restore-$PID"
+  $restoreSourceRoot = $null
+  if (-not $PersistentApiReady) {
+    if (Test-Path -LiteralPath $PersistentRoot) {
+      Write-Host "    WARNING: panel archive API is not configured; using the legacy repository snapshot for this session only. Configure BOT_AGENT_URL/BOT_AGENT_TOKEN to persist new changes." -ForegroundColor Yellow
+      $restoreSourceRoot = $PersistentRoot
+    } else {
+      Write-Skip "persistent restore skipped: BOT_AGENT_URL/BOT_AGENT_TOKEN are not configured."
+      return
     }
-    # State runtime bot di dalam bot-project (sesi/auth/db) ikut direstore
-    # dari snapshot; Kocheng Runner tetap mengunduh kode project terbaru
-    # dari panel saat Deploy dan mempertahankan state ini melewati deploy.
-    # Hanya direktori regenerable yang tidak pernah ikut snapshot.
-    $extraArgs = @()
-    if ($source.Name -eq "kochengsdex-data") { $extraArgs = @("/XD", "node_modules", ".venv", "__pycache__", ".cache") }
-    & robocopy.exe $saved $source.Path /E /R:1 /W:1 /NFL /NDL /NJH /NJS @extraArgs | Out-Null
-    $restored = Get-ChildItem -Path $saved -Recurse -File -Force -ErrorAction SilentlyContinue
-    $script:PersistentRestoredFiles += @($restored).Count
-    foreach ($file in $restored) { $script:PersistentRestoredBytes += [long]$file.Length }
-    Write-Ok "restored $($source.Name): $(@($restored).Count) file(s)"
+  } else {
+    Write-Step "Restoring persistent data from panel storage"
+    try {
+      $downloaded = Receive-PersistentArchive -Destination $zipPath
+    } catch {
+      Write-Host "    WARNING: panel archive could not be downloaded; starting with an empty profile for this session: $($_.Exception.Message)" -ForegroundColor Yellow
+      Remove-Item -Path $zipPath -Force -ErrorAction SilentlyContinue
+      return
+    }
+    if (-not $downloaded) {
+      Remove-Item -Path $zipPath -Force -ErrorAction SilentlyContinue
+      if (Test-Path -LiteralPath $PersistentRoot) {
+        Write-Host "    WARNING: no panel archive yet; using the legacy repository snapshot once. The next snapshot uploads it to the panel." -ForegroundColor Yellow
+        $restoreSourceRoot = $PersistentRoot
+      } else {
+        Write-Skip "no saved persistent data in panel storage yet; starting fresh."
+        return
+      }
+    } else {
+      try {
+        $entryCount = Assert-PersistentArchiveSafe -ZipPath $zipPath
+        if (Test-Path -LiteralPath $extractRoot) { Remove-Item -Path $extractRoot -Recurse -Force -ErrorAction SilentlyContinue }
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $extractRoot)
+        Write-Ok "panel archive downloaded ($entryCount file(s))"
+      } catch {
+        Write-Host "    WARNING: panel archive rejected (unsafe or corrupt); restore skipped: $($_.Exception.Message)" -ForegroundColor Yellow
+        Remove-Item -Path $extractRoot -Recurse -Force -ErrorAction SilentlyContinue
+        return
+      } finally {
+        Remove-Item -Path $zipPath -Force -ErrorAction SilentlyContinue
+      }
+      $restoreSourceRoot = Join-Path $extractRoot $PersistentDirName
+    }
+  }
+  try {
+    if (-not $restoreSourceRoot -or -not (Test-Path -LiteralPath $restoreSourceRoot)) {
+      Write-Skip "archive has no $PersistentDirName folder; nothing to restore."
+      return
+    }
+    foreach ($source in (Get-PersistentSources)) {
+      $saved = Join-Path $restoreSourceRoot $source.Name
+      if (-not (Test-Path -LiteralPath $saved)) { continue }
+      if (-not (Test-Path -LiteralPath $source.Path)) {
+        New-Item -ItemType Directory -Path $source.Path -Force | Out-Null
+      }
+      # State runtime bot di dalam bot-project (sesi/auth/db) ikut direstore
+      # dari arsip panel; Kocheng Runner tetap mengunduh kode project terbaru
+      # dari panel saat Deploy dan mempertahankan state ini melewati deploy.
+      $extraArgs = @()
+      if ($source.Name -eq "kochengsdex-data") { $extraArgs = @("/XD", "node_modules", ".venv", "__pycache__", ".cache") }
+      & robocopy.exe $saved $source.Path /E /R:1 /W:1 /NFL /NDL /NJH /NJS @extraArgs | Out-Null
+      if ($LASTEXITCODE -ge 8) { throw "robocopy failed for $($source.Name) with exit code $LASTEXITCODE" }
+      $restored = @(Get-ChildItem -Path $saved -Recurse -File -Force -ErrorAction SilentlyContinue)
+      $script:PersistentRestoredFiles += $restored.Count
+      foreach ($file in $restored) { $script:PersistentRestoredBytes += [long]$file.Length }
+      Write-Ok "restored $($source.Name): $($restored.Count) file(s)"
+    }
+  } catch {
+    Write-Host "    WARNING: persistent restore was incomplete: $($_.Exception.Message)" -ForegroundColor Yellow
+  } finally {
+    if (Test-Path -LiteralPath $extractRoot) { Remove-Item -Path $extractRoot -Recurse -Force -ErrorAction SilentlyContinue }
   }
 }
 
@@ -1101,7 +1236,8 @@ if ($ConnectionMode -eq "gateway") {
 }
 
 # Restore persistent data BEFORE the session is declared ready, so the
-# desktop is already complete when the user connects.
+# desktop is already complete when the user connects. Data comes from the
+# panel archive over the authenticated agent API, never from Git.
 Restore-PersistentData
 
 # Kocheng Runner (Bot Manager agent): starts after restore so the bot

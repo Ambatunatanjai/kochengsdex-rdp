@@ -90,7 +90,6 @@ jobs:
           BOT_AGENT_URL: ${{ secrets.BOT_AGENT_URL }}
           PERSISTENT_MAX_MB: ${{ secrets.PERSISTENT_MAX_MB }}
           PERSISTENT_SYNC_MINUTES: ${{ secrets.PERSISTENT_SYNC_MINUTES }}
-          PERSISTENT_INCLUDE_SECRETS: ${{ secrets.PERSISTENT_INCLUDE_SECRETS }}
         run: |
           $ErrorActionPreference = "Stop"
           $workspace = $env:GITHUB_WORKSPACE

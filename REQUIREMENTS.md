@@ -10,6 +10,10 @@
 
 - Secret `TS_AUTHKEY` with a valid, reusable Tailscale auth key.
 - Optional secrets `RDP_USER`, `RDP_PASSWORD`, `SESSION_MINUTES`.
+- Optional `BOT_AGENT_URL` and `BOT_AGENT_TOKEN` so the runner can restore and
+  save persistent data through the Kochengsdex panel. When they are missing,
+  the desktop still starts but persistent restore/save is skipped with a
+  warning.
 - Workflow permission `contents: write` so `connection.json` can be published.
 
 ## Network
