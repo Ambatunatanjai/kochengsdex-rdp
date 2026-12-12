@@ -27,7 +27,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-AGENT_VERSION = "1.9.1"
+AGENT_VERSION = "1.10.0"
 NODE_ENTRY_CANDIDATES = ("index.js", "server.js", "app.js", "main.js", "bot.js")
 PYTHON_ENTRY_CANDIDATES = ("main.py", "app.py", "bot.py", "run.py")
 
@@ -187,6 +187,62 @@ def parse_env_prefixed_command(script: str) -> tuple[dict[str, str], list[str]] 
     if not env and not used_cross_env:
         return None
     return env, rest
+
+
+def parse_requirement_line(line: str) -> tuple[str, str] | None:
+    """Uraikan satu baris requirements.txt → (nama distribusi, spec mentah).
+
+    Baris kosong/komentar/opsi pip (-r, --index-url, ...) dikembalikan
+    None; pemanggil menangani -r secara rekursif. Komentar inline
+    (didahului spasi) dibuang; extras [..], specifier versi, marker
+    environment (; ...) dibuang dari nama distribusi.
+    """
+    raw = str(line or "").strip()
+    if not raw or raw.startswith("#") or raw.startswith("-"):
+        return None
+    if " #" in raw:
+        raw = raw.split(" #", 1)[0].strip()
+    if "://" in raw or raw.startswith(("git+", "hg+", "svn+", "bzr+")):
+        # URL/VCS requirement: nama dari fragmen egg= bila ada, selainnya
+        # baris mentah dipakai pip apa adanya dengan nama kosong.
+        match = re.search(r"[#&]egg=([A-Za-z0-9_.-]+)", raw)
+        return ((match.group(1) if match else ""), raw)
+    match = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*[A-Za-z0-9]|[A-Za-z0-9])(\s*\[[^\]]*\])?", raw)
+    if not match:
+        return None
+    return (match.group(1), raw)
+
+
+def parse_requirements_file(path: Path, _seen: set[Path] | None = None, _depth: int = 0) -> list[tuple[str, str]]:
+    """Semua requirement (nama, spec) dari file + include -r rekursif."""
+    if _depth > 5:
+        return []
+    seen = _seen if _seen is not None else set()
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    if resolved in seen:
+        return []
+    seen.add(resolved)
+    try:
+        lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return []
+    out: list[tuple[str, str]] = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith(("-r ", "--requirement ")):
+            target = stripped.split(None, 1)[1].strip().strip('"').strip("'")
+            included = Path(target)
+            if not included.is_absolute():
+                included = path.parent / included
+            out += parse_requirements_file(included, seen, _depth + 1)
+            continue
+        parsed = parse_requirement_line(line)
+        if parsed is not None:
+            out.append(parsed)
+    return out
 
 
 _MSVC_CHECKED = False
@@ -589,7 +645,7 @@ def summarize_install_failure(lines: list[str]) -> str:
             ):
                 picked.append(line)
                 break
-    markers = ("ERR!", "404", "Visual Studio", "Pre-built", "not installable", "EACCES", "ENOTFOUND", "ETIMEDOUT", "CERT_", "ENOENT")
+    markers = ("ERR!", "404", "Visual Studio", "Pre-built", "not installable", "EACCES", "ENOTFOUND", "ETIMEDOUT", "CERT_", "ENOENT", "cl.exe", "Failed building wheel", "subprocess-exited-with-error", "Could not find a version", "No matching distribution")
     for line in germane:
         if len(picked) >= 4:
             break
@@ -845,6 +901,7 @@ class KochRunner:
         self._install_lock = threading.Lock()
         self._output_tail: list[str] = []
         self._node_version_cache: dict[str, str | None] = {}
+        self._python_version_cache: dict[str, str | None] = {}
         self._node_selection_cache: dict[str, str | None] = {}
         self._bot_lock = threading.Lock()
         self._bot_proc: subprocess.Popen | None = None
@@ -1022,6 +1079,7 @@ class KochRunner:
             browser_root = self.project_dir.parent / "browser-cache"
             env["PUPPETEER_CACHE_DIR"] = str(browser_root / "puppeteer")
             env["PLAYWRIGHT_BROWSERS_PATH"] = str(browser_root / "playwright")
+            env["PIP_CACHE_DIR"] = str(self.project_dir.parent / "pip-cache")
         except Exception:
             pass
         return env
@@ -1144,6 +1202,90 @@ class KochRunner:
     def _venv_python(self, base: Path | None = None) -> Path:
         return (base or self.project_dir) / ".venv" / "Scripts" / "python.exe"
 
+    def _pip_cache_dir(self) -> Path:
+        """Cache pip persisten sesi (ikut snapshot panel)."""
+        cache = self.project_dir.parent / "pip-cache"
+        try:
+            cache.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        return cache
+
+    def _python_version_of(self, exe: str | Path) -> str | None:
+        key = str(exe)
+        if key in self._python_version_cache:
+            return self._python_version_cache[key]
+        version: str | None = None
+        try:
+            out = subprocess.run([key, "--version"], capture_output=True, text=True, timeout=20)
+            parsed = parse_node_version((out.stdout or "") + (out.stderr or ""))
+            if parsed is not None:
+                version = f"{parsed[0]}.{parsed[1]}.{parsed[2]}"
+        except Exception:
+            version = None
+        self._python_version_cache[key] = version
+        return version
+
+    def _validate_python_deps(
+        self, venv_python: Path, dist_names: list[str], degraded: set[str]
+    ) -> tuple[str | None, list[str]]:
+        """Tiap distribusi terpasang di venv (metadata), bukan sekadar folder.
+
+        Distribusi yang gagal dipasang di fase per-package masuk
+        `degraded` → peringatan. Distribusi wajib yang hilang tanpa
+        degradasi tercatat → kegagalan dengan penyebabnya.
+        """
+        names = [n for n in dict.fromkeys(dist_names) if n]
+        if not names:
+            return None, []
+        script = (
+            "import json,sys\n"
+            "from importlib import metadata\n"
+            "missing=[]\n"
+            "for name in json.loads(sys.argv[1]):\n"
+            " try:\n"
+            "  metadata.version(name)\n"
+            " except Exception:\n"
+            "  missing.append(name)\n"
+            "print('VALIDATION_JSON '+json.dumps({'missing':missing}))\n"
+        )
+        script_path = Path(self.config.get("config_dir") or ".") / "validate-python-deps.py"
+        try:
+            script_path.parent.mkdir(parents=True, exist_ok=True)
+            script_path.write_text(script, encoding="utf-8")
+            out = subprocess.run(
+                [str(venv_python), str(script_path), json.dumps(names)],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+        except Exception as exc:
+            return f"Validasi dependency Python gagal dijalankan: {exc}", []
+        result_line = None
+        for line in (out.stdout or "").splitlines():
+            if line.startswith("VALIDATION_JSON "):
+                result_line = line[len("VALIDATION_JSON "):]
+        if result_line is None:
+            snippet = ((out.stderr or "") + (out.stdout or "")).strip().splitlines()
+            return "Validasi dependency Python tidak menghasilkan laporan: " + (
+                snippet[-1][:300] if snippet else f"exit {out.returncode}"
+            ), []
+        try:
+            report = json.loads(result_line)
+        except ValueError:
+            return "Laporan validasi dependency Python rusak.", []
+        missing = [str(m) for m in (report.get("missing") or [])]
+        degraded_lower = {d.lower() for d in degraded}
+        hard = [m for m in missing if m.lower() not in degraded_lower]
+        warnings = [f"{m}: tidak terpasang (build/install gagal di fase per-package)" for m in missing if m.lower() in degraded_lower]
+        if hard:
+            pyver = self._python_version_of(venv_python) or "?"
+            return (
+                f"Dependency Python tidak ditemukan di venv (Python {pyver}) setelah instalasi: "
+                + ", ".join(sorted(hard)[:12])
+            ), warnings
+        return None, warnings
+
     def _fetch_manifest(self) -> dict:
         """Minta manifest dengan retry terbatas (timeout per percobaan)."""
         last_exc: Exception | None = None
@@ -1181,8 +1323,10 @@ class KochRunner:
         total = int(manifest.get("total_bytes") or 0)
         if total > 1024 * 1024 * 1024:
             raise RuntimeError(f"Ukuran project ({total} byte) melebihi batas unduh agent (1 GB).")
+        version_id = str(manifest.get("version_id") or "")
         self.emit(
-            f"Manifest diterima dalam {time.monotonic() - started:.1f} detik: {len(files)} file ({total / 1048576:.2f} MB)."
+            f"Manifest diterima dalam {time.monotonic() - started:.1f} detik: {len(files)} file "
+            f"({total / 1048576:.2f} MB)" + (f", versi project {version_id[:12]}" if version_id else "") + "."
         )
         self.emit("Menyiapkan direktori project...")
         staging = self.project_dir.parent / f"{self.project_dir.name}.staging-{os.getpid()}"
@@ -1539,6 +1683,14 @@ class KochRunner:
                 current = self._node_version_of(self._select_node_executable(base))
                 if not recorded or recorded != current:
                     return False
+            elif runtime == "python":
+                # venv dari versi Python lain tidak boleh dipakai ulang
+                # secara diam-diam (wheel/ABI native bisa tidak cocok).
+                recorded_ver = data.get("python_version")
+                venv_py = self._venv_python(base)
+                current_ver = self._python_version_of(venv_py) if venv_py.is_file() else None
+                if not recorded_ver or recorded_ver != current_ver:
+                    return False
             return True
         except (ValueError, OSError):
             return False
@@ -1551,6 +1703,10 @@ class KochRunner:
             payload: dict = {"hash": deps_manifest_hash(base, runtime), "runtime": runtime}
             if runtime == "node":
                 payload["node_version"] = self._node_version_of(self._select_node_executable(base))
+                payload["platform"] = sys.platform
+            elif runtime == "python":
+                venv_py = self._venv_python(base)
+                payload["python_version"] = self._python_version_of(venv_py) if venv_py.is_file() else None
                 payload["platform"] = sys.platform
             state_file.write_text(json.dumps(payload), encoding="utf-8")
         except OSError:
@@ -2248,6 +2404,18 @@ class KochRunner:
         self.emit("Memeriksa virtual environment...")
         venv_python = self._venv_python(base)
         created = False
+        if venv_python.is_file() and self._preferred_python_version:
+            # venv dari versi Python lain tidak dipakai ulang diam-diam:
+            # wheel/native bisa tidak cocok. Buat ulang venv (regenerable,
+            # di luar snapshot persisten) sebelum instalasi.
+            existing_ver = self._python_version_of(venv_python) or ""
+            existing_mm = ".".join(existing_ver.split(".")[:2])
+            if existing_mm and existing_mm != self._preferred_python_version:
+                self.emit(
+                    f"Virtual environment memakai Python {existing_ver}; pilihan bot Python "
+                    f"{self._preferred_python_version} — membuat ulang venv."
+                )
+                shutil.rmtree(base / ".venv", ignore_errors=True)
         if not venv_python.is_file():
             self.emit("Membuat virtual environment Python project...")
             code = self._run_stream(
@@ -2270,17 +2438,90 @@ class KochRunner:
             self.emit("Dependency sudah sesuai. Melewati instalasi ulang.")
             return
         self.emit("Dependency belum tersedia atau berubah. Menginstal dependency yang belum tersedia...")
+        pip_cache = str(self._pip_cache_dir())
+        base_pip = [str(venv_python), "-m", "pip", "--cache-dir", pip_cache]
+        install_started = time.monotonic()
         if requirements.is_file():
-            cmd = [str(venv_python), "-m", "pip", "install", "-r", str(requirements)]
-            label = "pip install -r requirements.txt"
-        else:
-            cmd = [str(venv_python), "-m", "pip", "install", "."]
-            label = "pip install . (pyproject.toml)"
+            # Fase 1: wheel-only. Package dengan wheel kompatibel Python/OS/
+            # arsitektur ini terpasang tanpa kompilasi apa pun (tidak ada
+            # cl.exe yang disentuh bila tidak perlu).
+            self.emit("Fase 1/2: menginstal wheel yang tersedia (--only-binary)...")
+            total_now, _kind_now = _lockfile_total_packages(base, "python")
+            self._emit_deps_progress(
+                deps_progress_payload("python", _done_package_count(base, "python", None), total_now,
+                                      "mengunduh wheel", 0, "installing")
+            )
+            binary_cmd = base_pip + ["install", "--only-binary=:all:", "-r", str(requirements)]
+            try:
+                binary_code = self._run_stream(binary_cmd, base, timeout=1200)
+            except InterruptedError as exc:
+                self._emit_deps_final("python", base, "interrupted", started=install_started, error=str(exc))
+                raise
+            except TimeoutError as exc:
+                self._emit_deps_final("python", base, "failed", started=install_started,
+                                      error=f"Instalasi wheel timeout: {exc}")
+                raise RuntimeError(f"Instalasi wheel timeout: {exc}") from exc
+            if binary_code == 0:
+                self._write_deps_state("python", base)
+                self._emit_deps_final("python", base, "success", started=install_started, exit_code=0)
+                self.emit("Dependency berhasil diinstal dan tervalidasi.")
+                return
+            # Fase 2: sebagian package tidak punya wheel. Instal satu per
+            # satu dengan --prefer-binary: yang punya wheel tetap cepat;
+            # yang hanya ada sdist diberi degradasi terbuka per package,
+            # bukan menggagalkan seluruh instalasi dalam satu resolusi pip.
+            self.emit(
+                "Fase 2/2: sebagian package tidak memiliki wheel; menginstal per package (--prefer-binary)...",
+                "stderr",
+            )
+            req_specs = parse_requirements_file(requirements)
+            degraded: dict[str, str] = {}
+            for dist_name, raw_spec in req_specs:
+                label_pkg = dist_name or raw_spec[:60]
+                self._emit_deps_progress(
+                    deps_progress_payload("python", _done_package_count(base, "python", None), total_now,
+                                          label_pkg, time.monotonic() - install_started, "installing")
+                )
+                pkg_cmd = base_pip + ["install", "--prefer-binary", raw_spec]
+                try:
+                    pkg_code = self._run_stream(pkg_cmd, base, timeout=1200)
+                except InterruptedError as exc:
+                    self._emit_deps_final("python", base, "interrupted", started=install_started,
+                                          error=str(exc), current=label_pkg)
+                    raise
+                except TimeoutError as exc:
+                    degraded[dist_name or raw_spec] = f"{label_pkg}: timeout instalasi ({exc})"
+                    continue
+                if pkg_code != 0:
+                    summary = summarize_install_failure(self._output_tail)
+                    degraded[dist_name or raw_spec] = f"{label_pkg}: {summary}"
+                    self.emit(f"Package {label_pkg} gagal dipasang (exit {pkg_code}); ditandai terdegradasi.", "stderr")
+            validation_error, load_warnings = self._validate_python_deps(
+                venv_python, [name for name, _raw in req_specs], set(degraded)
+            )
+            warnings = list(degraded.values()) + load_warnings
+            if validation_error:
+                self._emit_deps_final("python", base, "failed", started=install_started, exit_code=0,
+                                      error=validation_error)
+                raise RuntimeError(validation_error)
+            self._write_deps_state("python", base)
+            warning_text = None
+            if warnings:
+                warning_text = "Dependency terdegradasi: " + "; ".join(warnings)[:420]
+                self.emit(f"Instalasi selesai dengan {len(warnings)} peringatan degradasi: {warning_text}", "stderr")
+            self._emit_deps_final("python", base, "success", started=install_started, exit_code=0, error=warning_text)
+            self.emit("Dependency berhasil diinstal dan tervalidasi.")
+            return
+        # pyproject.toml: satu instalasi project dengan preferensi binary.
+        label = "pip install . (pyproject.toml)"
+        cmd = base_pip + ["install", "--prefer-binary", "."]
         self.emit(f"Menginstal dependency menggunakan {label}...")
         code = self._run_install_with_progress(cmd, base, "python")
         if code != 0:
+            pyver = self._python_version_of(venv_python) or "?"
             raise RuntimeError(
-                f"{label} gagal dengan exit code {code}: {summarize_install_failure(self._output_tail)}"
+                f"{label} gagal dengan exit code {code} (Python {pyver}): "
+                f"{summarize_install_failure(self._output_tail)}"
             )
         self._write_deps_state("python", base)
         self.emit("Dependency berhasil diinstal.")
