@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import re
 import shutil
 import signal
@@ -25,7 +26,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-AGENT_VERSION = "1.7.0"
+AGENT_VERSION = "1.7.1"
 NODE_ENTRY_CANDIDATES = ("index.js", "server.js", "app.js", "main.js", "bot.js")
 PYTHON_ENTRY_CANDIDATES = ("main.py", "app.py", "bot.py", "run.py")
 
@@ -379,6 +380,46 @@ def _done_package_count(base: Path, runtime: str, expected: set[str] | None) -> 
         normalized = {_normalize_dist_name(n) for n in installed}
         return len(expected & normalized)
     return len(installed)
+
+
+def _host_platform_arch() -> tuple[str, str]:
+    """(os, arch) gaya npm untuk host ini: win32/linux/darwin + x64/arm64/ia32."""
+    plat = sys.platform  # 'win32' | 'linux' | 'darwin'
+    mach = platform.machine().lower()
+    arch = {
+        "amd64": "x64",
+        "x86_64": "x64",
+        "x64": "x64",
+        "arm64": "arm64",
+        "aarch64": "arm64",
+        "i386": "ia32",
+        "i686": "ia32",
+        "ia32": "ia32",
+    }.get(mach, mach)
+    return plat, arch
+
+
+def _meta_matches_platform(meta: dict) -> bool:
+    """True bila entri lockfile/package.json berlaku untuk platform aktif.
+
+    Paket binary lintas-platform (mis. @ffmpeg-installer/linux-arm64 di
+    lockfile project Windows) mencantumkan os/cpu khusus; parent package
+    memilih binary yang benar saat runtime. Paket seperti itu tidak boleh
+    di-rebuild manual di platform lain — npm ci sendiri melewatkannya.
+    """
+    plat, arch = _host_platform_arch()
+    for field, host in (("os", plat), ("cpu", arch)):
+        vals = meta.get(field) if isinstance(meta, dict) else None
+        if not vals:
+            continue
+        if isinstance(vals, str):
+            vals = [vals]
+        if f"!{host}" in vals:
+            return False
+        positives = [v for v in vals if not str(v).startswith("!")]
+        if positives and host not in positives:
+            return False
+    return True
 
 
 def engines_min_node_major(project_dir: Path) -> int | None:
@@ -1288,7 +1329,16 @@ class KochRunner:
         deps: list[str] = []
         for field in ("dependencies", "devDependencies"):
             deps += [str(k) for k in (manifest.get(field) or {}).keys()]
-        if not deps:
+        # optionalDependencies dipisahkan: tidak terpasangnya paket
+        # opsional (mis. binary platform lain) adalah peringatan, bukan
+        # kegagalan — dan tidak boleh membuat validasi selalu gagal
+        # sehingga instalasi terulang setiap Start.
+        optional_deps: list[str] = [
+            str(k)
+            for k in (manifest.get("optionalDependencies") or {}).keys()
+            if str(k) not in deps
+        ]
+        if not deps and not optional_deps:
             return None, []
         # Validasi mengikuti format paket: paket CommonJS di-require, paket
         # ESM (termasuk yang memakai top-level await, mis. mupdf) divalidasi
@@ -1297,30 +1347,40 @@ class KochRunner:
         script = (
             "const fs=require('fs'),path=require('path');\n"
             "const {pathToFileURL}=require('url');\n"
-            "const base=process.argv[2]; const deps=JSON.parse(process.argv[3]);\n"
+            "const base=process.argv[2]; const spec=JSON.parse(process.argv[3]);\n"
             "const {createRequire}=require('module'); const req=createRequire(path.join(base,'package.json'));\n"
-            "const missing=[]; const loadErrors=[];\n"
+            "const missing=[]; const loadErrors=[]; const softMissing=[]; const softLoadErrors=[];\n"
+            "const all=[];\n"
+            "for(const d of (spec.required||[])){all.push({dep:d,optional:false});}\n"
+            "for(const d of (spec.optional||[])){all.push({dep:d,optional:true});}\n"
             "(async()=>{\n"
-            " for(const dep of deps){const dir=path.join(base,'node_modules',...dep.split('/'));\n"
-            "  if(!fs.existsSync(path.join(dir,'package.json'))){missing.push(dep);continue;}\n"
+            " for(const item of all){const dep=item.dep; const dir=path.join(base,'node_modules',...dep.split('/'));\n"
+            "  const miss=()=>{(item.optional?softMissing:missing).push(dep);};\n"
+            "  if(!fs.existsSync(path.join(dir,'package.json'))){miss();continue;}\n"
             "  let entry=null; let restricted=false;\n"
-            "  try{entry=req.resolve(dep);}catch(e){if(e.code==='ERR_PACKAGE_PATH_NOT_EXPORTED'){restricted=true;}else{missing.push(dep);continue;}}\n"
+            "  try{entry=req.resolve(dep);}catch(e){if(e.code==='ERR_PACKAGE_PATH_NOT_EXPORTED'){restricted=true;}else{miss();continue;}}\n"
             "  if(restricted){continue;}\n"
+            "  const failLoad=(msg)=>{(item.optional?softLoadErrors:loadErrors).push(msg);};\n"
             "  try{req(dep);}catch(e){\n"
             "   if(e.code==='ERR_REQUIRE_ESM'||e.code==='ERR_REQUIRE_ASYNC_MODULE'){\n"
-            "    try{await import(pathToFileURL(entry).href);}catch(e2){loadErrors.push(dep+': '+(e2.code||'')+' '+String(e2.message||e2).split('\\n')[0]);}\n"
-            "   }else{loadErrors.push(dep+': '+(e.code||'')+' '+String(e.message||e).split('\\n')[0]);}\n"
+            "    try{await import(pathToFileURL(entry).href);}catch(e2){failLoad(dep+': '+(e2.code||'')+' '+String(e2.message||e2).split('\\n')[0]);}\n"
+            "   }else{failLoad(dep+': '+(e.code||'')+' '+String(e.message||e).split('\\n')[0]);}\n"
             "  }\n"
             " }\n"
-            " console.log('VALIDATION_JSON '+JSON.stringify({missing,loadErrors}));\n"
-            "})().catch(e=>{console.log('VALIDATION_JSON '+JSON.stringify({missing:[],loadErrors:['validator: '+String((e&&e.message)||e).split('\\n')[0]]}));});\n"
+            " console.log('VALIDATION_JSON '+JSON.stringify({missing,loadErrors,softMissing,softLoadErrors}));\n"
+            "})().catch(e=>{console.log('VALIDATION_JSON '+JSON.stringify({missing:[],loadErrors:['validator: '+String((e&&e.message)||e).split('\\n')[0]],softMissing:[],softLoadErrors:[]}));});\n"
         )
         script_path = Path(self.config.get("config_dir") or ".") / "validate-deps.js"
         try:
             script_path.parent.mkdir(parents=True, exist_ok=True)
             script_path.write_text(script, encoding="utf-8")
             out = subprocess.run(
-                [node_exe, str(script_path), str(base), json.dumps(deps)],
+                [
+                    node_exe,
+                    str(script_path),
+                    str(base),
+                    json.dumps({"required": deps, "optional": optional_deps}),
+                ],
                 cwd=str(base), capture_output=True, text=True, timeout=300,
             )
         except Exception as exc:
@@ -1340,6 +1400,10 @@ class KochRunner:
         load_errors = report.get("loadErrors") or []
         hard_load_errors = [e for e in load_errors if e.split(":", 1)[0] not in degraded]
         warnings = [e for e in load_errors if e.split(":", 1)[0] in degraded]
+        # Dependency opsional yang tidak ada/gagal muat: peringatan saja.
+        for name in report.get("softMissing") or []:
+            warnings.append(f"opsional tidak terpasang di platform ini: {name}")
+        warnings += list(report.get("softLoadErrors") or [])
         if missing:
             return "Dependency tidak ditemukan di node_modules setelah instalasi: " + ", ".join(missing[:12]), warnings
         if hard_load_errors:
@@ -1359,6 +1423,17 @@ class KochRunner:
                 seen_names: set[str] = set()
                 for key, meta in (data.get("packages") or {}).items():
                     if not key.startswith("node_modules/") or not isinstance(meta, dict) or not meta.get("hasInstallScript"):
+                        continue
+                    # Hanya paket platform ini yang benar-benar terinstal.
+                    # Lockfile memuat SEMUA varian binary lintas-platform
+                    # (mis. @ffmpeg-installer/linux-arm64 pada project
+                    # Windows); me-rebuild paket yang dilewati npm ci di
+                    # platform ini hanya mencetak "rebuilt successfully"
+                    # tanpa kerja nyata — dan tampak seperti instalasi
+                    # mengulang tanpa selesai.
+                    if not _meta_matches_platform(meta):
+                        continue
+                    if not (base.joinpath(*key.split("/")) / "package.json").is_file():
                         continue
                     # Semua tingkat tree: paket nested (node_modules/a/node_modules/b)
                     # yang script-nya dilewati fase 1 tetap harus di-rebuild walau
@@ -1391,6 +1466,8 @@ class KochRunner:
                 try:
                     meta = json.loads(pkg_file.read_text(encoding="utf-8", errors="ignore"))
                 except (ValueError, OSError):
+                    continue
+                if not _meta_matches_platform(meta):
                     continue
                 scripts = meta.get("scripts") or {}
                 if any(k in scripts for k in ("preinstall", "install", "postinstall")):
