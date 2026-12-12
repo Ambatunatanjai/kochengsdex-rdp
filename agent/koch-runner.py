@@ -27,7 +27,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-AGENT_VERSION = "1.7.3"
+AGENT_VERSION = "1.8.0"
 NODE_ENTRY_CANDIDATES = ("index.js", "server.js", "app.js", "main.js", "bot.js")
 PYTHON_ENTRY_CANDIDATES = ("main.py", "app.py", "bot.py", "run.py")
 
@@ -774,6 +774,60 @@ def _load_or_create_instance_id(config_dir: Path) -> str:
     return new_id
 
 
+def coerce_node_major(value) -> int | None:
+    """Major Node.js dari config panel (20..25); None bila otomatis/tidak valid."""
+    try:
+        major = int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+    return major if major in {20, 21, 22, 23, 24, 25} else None
+
+
+def cpu_percent_from_samples(prev_ticks: int, cur_ticks: int, elapsed_s: float, cpu_count: int) -> float | None:
+    """Persentase CPU (kapasitas total mesin) dari dua sampel waktu proses.
+
+    Ticks adalah satuan 100ns (FILETIME Windows). Hasil dibulatkan 1
+    desimal. Sampel mundur/0 → None.
+    """
+    if elapsed_s <= 0 or cpu_count <= 0:
+        return None
+    delta_s = (cur_ticks - prev_ticks) / 10_000_000.0
+    if delta_s < 0:
+        return None
+    return round(min(100.0, delta_s / elapsed_s / cpu_count * 100.0), 1)
+
+
+def _process_time_ticks(pid: int) -> int | None:
+    """Kernel+user time proses (satuan 100ns) via GetProcessTimes, Windows."""
+    if not sys.platform.startswith("win"):
+        return None
+    try:
+        import ctypes
+
+        class FILETIME(ctypes.Structure):
+            _fields_ = [("dwLowDateTime", ctypes.c_ulong), ("dwHighDateTime", ctypes.c_ulong)]
+
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return None
+        try:
+            creation, exit_t, kernel_t, user_t = FILETIME(), FILETIME(), FILETIME(), FILETIME()
+            ok = kernel32.GetProcessTimes(
+                handle, ctypes.byref(creation), ctypes.byref(exit_t), ctypes.byref(kernel_t), ctypes.byref(user_t)
+            )
+            if not ok:
+                return None
+            total = 0
+            for ft in (kernel_t, user_t):
+                total += (ft.dwHighDateTime << 32) | ft.dwLowDateTime
+            return total
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return None
+
+
 class KochRunner:
     def __init__(self, config: dict):
         self.config = config
@@ -803,6 +857,9 @@ class KochRunner:
         self._bot_reader_threads: list[threading.Thread] = []
         self._start_env_overrides: dict[str, str] = {}
         self._prestart_pending: bool = False
+        self._preferred_node_major: int | None = None
+        self._cpu_sample: tuple[int, float, int] | None = None  # (pid, monotonic, ticks 100ns)
+        self._stdin_lock = threading.Lock()
         self._session_id = None
         self._exit_reason = "shutdown"
         self._auto_start_done = False
@@ -855,9 +912,63 @@ class KochRunner:
             "started_at": self._bot_started_at,
             "exit_code": self._bot_exit_code,
             "error": self._bot_error,
-            "cpu_percent": None,
+            "cpu_percent": self._cpu_percent(pid),
             "mem_mb": self._mem_mb(pid),
+            "mem_percent": self._mem_percent(),
         }
+
+    def _cpu_percent(self, pid: int | None) -> float | None:
+        """CPU proses bot (%) dari delta waktu proses antar-sampel.
+
+        Sampling mengikuti nhịp flush status (~3 dtk): baca kernel+user
+        time proses lewat GetProcessTimes (Windows), hitung delta.
+        Nilai pertama / proses baru / platform non-Windows → None
+        (panel menampilkan "—", bukan angka palsu).
+        """
+        if not pid:
+            self._cpu_sample = None
+            return None
+        ticks = _process_time_ticks(pid)
+        now = time.monotonic()
+        prev = self._cpu_sample
+        self._cpu_sample = (pid, now, ticks) if ticks is not None else None
+        if ticks is None or prev is None or prev[0] != pid:
+            return None
+        elapsed = now - prev[1]
+        if elapsed <= 0:
+            return None
+        return cpu_percent_from_samples(prev[2], ticks, elapsed, os.cpu_count() or 1)
+
+    def _mem_percent(self) -> float | None:
+        """Persentase RAM mesin yang dipakai (untuk konteks metrik bot)."""
+        if not sys.platform.startswith("win"):
+            return None
+        try:
+            import ctypes
+
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                return None
+            if not stat.ullTotalPhys:
+                return None
+            used = stat.ullTotalPhys - stat.ullAvailPhys
+            return round(used * 100.0 / stat.ullTotalPhys, 1)
+        except Exception:
+            return None
 
     def _write_status_file(self) -> None:
         """Status lokal untuk GUI Kocheng Runner (tanpa token)."""
@@ -1267,10 +1378,33 @@ class KochRunner:
         npm ci gagal. Bila versi PATH tidak memenuhi minimum engines,
         pilih Node toolcache tertinggi yang memenuhi.
         """
-        cache_key = str(base)
+        cache_key = f"{base}|{self._preferred_node_major or 'auto'}"
         if cache_key in self._node_selection_cache:
             return self._node_selection_cache[cache_key]
         selected = self._which("node")
+        preferred = self._preferred_node_major
+        if preferred is not None:
+            # Pilihan eksplisit pengguna per bot menang atas engines/PATH.
+            # Urutan: toolcache major yang sama → runtime tersimpan di
+            # cache persisten → unduh sekali sesuai kebutuhan.
+            exact = [
+                (version, exe)
+                for version, exe in self._toolcache_node_candidates()
+                if version[0] == preferred
+            ]
+            if exact:
+                selected = str(exact[-1][1])
+                self._node_selection_cache[cache_key] = selected
+                return selected
+            downloaded = self._ensure_node_runtime(preferred)
+            if downloaded:
+                self._node_selection_cache[cache_key] = downloaded
+                return downloaded
+            self.emit(
+                f"Node.js {preferred}.x yang dipilih belum tersedia di runner dan tidak dapat diunduh; "
+                "menggunakan Node.js yang tersedia sebagai fallback.",
+                "stderr",
+            )
         minimum = engines_min_node_major(base)
         if minimum is not None:
             current = parse_node_version(self._node_version_of(selected) or "")
@@ -1284,6 +1418,57 @@ class KochRunner:
                     selected = str(satisfying[-1][1])
         self._node_selection_cache[cache_key] = selected
         return selected
+
+    def _ensure_node_runtime(self, major: int) -> str | None:
+        """Unduh Node.js major tertentu ke cache persisten sesi (Windows).
+
+        Hanya dipanggil bila toolcache tidak punya major itu. Cache di
+        KochengsdexData\\node-runtimes ikut snapshot panel, jadi versi yang
+        sama tidak diunduh ulang antar-sesi. Mengembalikan path node.exe
+        atau None bila unduhan/ekstraksi gagal.
+        """
+        if not sys.platform.startswith("win"):
+            return None
+        import urllib.request
+        import zipfile
+
+        cache_root = self.project_dir.parent / "node-runtimes"
+        exe_name = "node.exe"
+        try:
+            if cache_root.is_dir():
+                for candidate in sorted(cache_root.glob(f"node-v{major}.*-win-x64/{exe_name}")):
+                    return str(candidate)
+        except OSError:
+            pass
+        try:
+            self.emit(f"Mengunduh Node.js {major}.x untuk bot (sekali per sesi runtime)...")
+            with urllib.request.urlopen("https://nodejs.org/dist/index.json", timeout=30) as resp:
+                index = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            version = None
+            for entry in index:
+                ver = str(entry.get("version") or "")
+                parsed = parse_node_version(ver)
+                if parsed is not None and parsed[0] == major and "win-x64" in (entry.get("files") or []):
+                    version = ver.lstrip("v")
+                    break
+            if not version:
+                return None
+            zip_name = f"node-v{version}-win-x64.zip"
+            url = f"https://nodejs.org/dist/v{version}/{zip_name}"
+            cache_root.mkdir(parents=True, exist_ok=True)
+            zip_path = cache_root / zip_name
+            if not zip_path.is_file():
+                tmp_zip = zip_path.with_suffix(".zip.tmp")
+                with urllib.request.urlopen(url, timeout=300) as resp, open(tmp_zip, "wb") as fh:
+                    shutil.copyfileobj(resp, fh, length=1024 * 256)
+                tmp_zip.replace(zip_path)
+            with zipfile.ZipFile(zip_path) as zf:
+                zf.extractall(cache_root)
+            exe = cache_root / f"node-v{version}-win-x64" / exe_name
+            return str(exe) if exe.is_file() else None
+        except Exception as exc:
+            self.emit(f"Unduhan Node.js {major}.x gagal: {type(exc).__name__}: {exc}", "stderr")
+            return None
 
     def _pm_for_node(self, node_exe: str | None, pm: str) -> str | None:
         """Executable package manager yang sebungkus dengan Node terpilih."""
@@ -2130,6 +2315,7 @@ class KochRunner:
                 proc = subprocess.Popen(
                     cmd,
                     cwd=str(work_dir),
+                    stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
@@ -2161,6 +2347,34 @@ class KochRunner:
                 self._bot_reader_threads.append(reader)
             threading.Thread(target=self._watcher, args=(proc,), daemon=True).start()
             self.emit(f"Bot berhasil berjalan (pid {proc.pid}).")
+
+    def write_stdin(self, text: str) -> bool:
+        """Tulis teks pengguna langsung ke stdin proses bot yang berjalan.
+
+        Tanpa shell apa pun (tidak ada command injection): teks ditulis
+        apa adanya ke pipe stdin child, diakhiri newline bila belum ada.
+        Menampilkan input di Console lewat stream "user" agar pengguna
+        melihat apa yang dikirimnya. False bila bot tidak berjalan.
+        """
+        text = str(text or "")
+        if len(text) > 1000:
+            text = text[:1000]
+        with self._stdin_lock:
+            with self._bot_lock:
+                proc = self._bot_proc
+            if proc is None or proc.poll() is not None or proc.stdin is None:
+                self.emit("Input console tidak dikirim: bot tidak sedang berjalan.", "stderr")
+                return False
+            payload = text if text.endswith("\n") else text + "\n"
+            try:
+                proc.stdin.write(payload)
+                proc.stdin.flush()
+            except (BrokenPipeError, OSError, ValueError) as exc:
+                self.emit(f"Input console gagal ditulis ke bot: {exc}", "stderr")
+                return False
+        for line in text.rstrip("\r\n").splitlines() or [text]:
+            self.emit(f"> {line}", "user")
+        return True
 
     def _watcher(self, proc: subprocess.Popen) -> None:
         code = proc.wait()
@@ -2277,6 +2491,7 @@ class KochRunner:
         return True, None
 
     def run_command(self, command: dict, config: dict) -> None:
+        self._preferred_node_major = coerce_node_major(config.get("node_version"))
         ctype = command.get("type")
         ok, error = True, None
         try:
@@ -2418,6 +2633,9 @@ class KochRunner:
                 self._shutdown.set()
                 break
             config = result.get("config") or config
+            self._preferred_node_major = coerce_node_major(config.get("node_version"))
+            for console_input in result.get("inputs") or []:
+                self.write_stdin(str(console_input.get("text") or ""))
             commands = result.get("commands") or []
             if commands and not self._command_busy():
                 # Worker thread mengeksekusi berurutan; loop utama tidak
