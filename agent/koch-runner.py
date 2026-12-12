@@ -27,7 +27,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-AGENT_VERSION = "1.9.0"
+AGENT_VERSION = "1.9.1"
 NODE_ENTRY_CANDIDATES = ("index.js", "server.js", "app.js", "main.js", "bot.js")
 PYTHON_ENTRY_CANDIDATES = ("main.py", "app.py", "bot.py", "run.py")
 
@@ -1714,9 +1714,57 @@ class KochRunner:
         if missing:
             return "Dependency tidak ditemukan di node_modules setelah instalasi: " + ", ".join(missing[:12]), warnings
         if hard_load_errors:
-            return "Dependency gagal dimuat setelah instalasi: " + "; ".join(hard_load_errors[:6]), warnings
+            message = "Dependency gagal dimuat setelah instalasi: " + "; ".join(hard_load_errors[:6])
+            native_hints = self._native_load_hints(base, node_exe, hard_load_errors)
+            if native_hints:
+                message += " | " + native_hints
+            return message, warnings
         self.emit(f"Validasi dependency lolos ({len(deps)} dependency langsung dapat dimuat).")
         return None, warnings
+
+    def _native_load_hints(self, base: Path, node_exe: str | None, load_errors: list[str]) -> str:
+        """Petunjuk diagnostik untuk kegagalan modul native (ERR_DLOPEN_FAILED).
+
+        Hanya untuk error yang berbau native (.node/ABI/DLL): sertakan
+        versi Node aktif + ABI-nya, versi package terpasang, dan arah
+        perbaikan yang benar — tanpa mengganti versi runtime pengguna
+        secara diam-diam dan tanpa mengklaim DLL tertentu hilang.
+        """
+        native_markers = ("ERR_DLOPEN_FAILED", "NODE_MODULE_VERSION", ".node", "different Node.js version")
+        hints: list[str] = []
+        node_version = self._node_version_of(node_exe) if node_exe else None
+        major = None
+        if node_version:
+            parsed = parse_node_version(node_version)
+            major = parsed[0] if parsed else None
+        abi_by_major = {16: 93, 18: 108, 20: 115, 21: 120, 22: 127, 23: 131, 24: 137, 25: 141}
+        for entry in load_errors[:3]:
+            if not any(marker in entry for marker in native_markers):
+                continue
+            dep = entry.split(":", 1)[0].strip()
+            pkg_meta: dict = {}
+            if dep:
+                pkg_file = base.joinpath("node_modules", *dep.split("/"), "package.json")
+                try:
+                    pkg_meta = json.loads(pkg_file.read_text(encoding="utf-8", errors="ignore"))
+                except (ValueError, OSError):
+                    pkg_meta = {}
+            version = str(pkg_meta.get("version") or "?")
+            parts = [
+                f"{dep}@{version}",
+                f"Node aktif {node_version or '?'} (ABI {abi_by_major.get(major, '?') if major else '?'})",
+            ]
+            if dep.startswith("@tensorflow/tfjs-node"):
+                parts.append(
+                    "prebuild tfjs-node 4.x umumnya tersedia untuk Node 18/20/22; "
+                    "pada Node 24/25 binary biasanya tidak tersedia (fallback kompilasi membutuhkan "
+                    "C++ toolchain) — pilih Node.js 22 untuk bot ini atau perbarui package tfjs-node"
+                )
+            parts.append(
+                "periksa binary .node sesuai platform/ABI dan Visual C++ Redistributable Windows"
+            )
+            hints.append("; ".join(parts))
+        return " | ".join(hints)[:450]
 
     def _packages_with_install_scripts(self, base: Path) -> list[str]:
         """Nama paket top-level yang memiliki lifecycle install script."""
