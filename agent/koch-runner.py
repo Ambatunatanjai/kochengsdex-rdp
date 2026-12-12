@@ -26,7 +26,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-AGENT_VERSION = "1.7.1"
+AGENT_VERSION = "1.7.2"
 NODE_ENTRY_CANDIDATES = ("index.js", "server.js", "app.js", "main.js", "bot.js")
 PYTHON_ENTRY_CANDIDATES = ("main.py", "app.py", "bot.py", "run.py")
 
@@ -725,6 +725,8 @@ class KochRunner:
         self._bot_exit_code: int | None = None
         self._bot_started_at: str | None = None
         self._bot_runtime: str | None = None
+        self._bot_output_tail: list[str] = []
+        self._bot_reader_threads: list[threading.Thread] = []
         self._session_id = None
         self._exit_reason = "shutdown"
         self._auto_start_done = False
@@ -740,8 +742,12 @@ class KochRunner:
 
     def _drain_logs(self) -> list[dict]:
         with self._log_lock:
-            drained, self._log_queue = self._log_queue, []
-            return drained[:200]
+            drained = self._log_queue[:200]
+            # Sisanya tetap di antrean untuk flush berikutnya — membuang
+            # baris di atas batas batch menghilangkan output bot persis
+            # saat proses mati cepat dan menghasilkan banyak baris.
+            self._log_queue = self._log_queue[200:]
+            return drained
 
     def _mem_mb(self, pid: int | None) -> float | None:
         if not pid:
@@ -1900,11 +1906,45 @@ class KochRunner:
 
     # -- bot lifecycle ---------------------------------------------------------
     def _reader(self, stream, name: str) -> None:
+        # readline() eksplisit: iterasi `for line in stream` pada pipe
+        # dapat menahan data di buffer internal reader saat proses mati
+        # cepat, sehingga baris error terakhir hilang. Setiap baris yang
+        # terbaca juga disimpan ke tail bot untuk ringkasan exit-code.
         try:
-            for line in stream:
-                self.emit(line.rstrip("\n"), name)
+            while True:
+                line = stream.readline()
+                if not line:
+                    break
+                text = line.rstrip("\r\n")
+                self._bot_output_tail.append(text)
+                if len(self._bot_output_tail) > 120:
+                    del self._bot_output_tail[: len(self._bot_output_tail) - 120]
+                self.emit(text, name)
         except Exception:
             pass
+
+    def _join_bot_readers(self, timeout: float = 5.0) -> None:
+        """Tunggu thread reader menguras pipe sampai EOF (output terakhir
+        tidak hilang hanya karena proses mati lebih dulu dari reader)."""
+        deadline = time.monotonic() + timeout
+        for thread in list(self._bot_reader_threads):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            thread.join(timeout=remaining)
+
+    def _bot_tail_summary(self, max_lines: int = 6) -> str:
+        """Baris output bot terakhir yang bermakna, untuk pesan exit code."""
+        picked: list[str] = []
+        for line in reversed(self._bot_output_tail):
+            text = line.strip()
+            if not text:
+                continue
+            picked.append(text)
+            if len(picked) >= max_lines:
+                break
+        picked.reverse()
+        return " | ".join(picked)[:450]
 
     def bot_running(self) -> bool:
         return self._bot_proc is not None and self._bot_proc.poll() is None
@@ -1954,42 +1994,64 @@ class KochRunner:
                 self.emit("Bot sudah berjalan; instance kedua tidak dibuat.")
                 self._bot_status = "running"
                 return
-            self.emit(f"Menjalankan bot: {label}")
-            proc = subprocess.Popen(
-                cmd,
-                cwd=str(cwd or self.project_dir),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-                env=self._child_env(),
-            )
+            work_dir = cwd or self.project_dir
+            self.emit(f"Menjalankan bot: {label} (cwd={work_dir}) perintah: {' '.join(str(c) for c in cmd)}")
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(work_dir),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                    env=self._child_env(),
+                )
+            except OSError as exc:
+                raise RuntimeError(
+                    f"Gagal menjalankan bot (cwd={work_dir}, perintah={' '.join(str(c) for c in cmd)}): "
+                    f"{type(exc).__name__}: {exc}"
+                ) from exc
             self._bot_proc = proc
             self._bot_runtime = runtime
             self._bot_status = "running"
             self._bot_error = None
             self._bot_exit_code = None
+            self._bot_output_tail = []
+            self._bot_reader_threads = []
             self._bot_started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
             if proc.stdout:
-                threading.Thread(target=self._reader, args=(proc.stdout, "stdout"), daemon=True).start()
+                reader = threading.Thread(target=self._reader, args=(proc.stdout, "stdout"), daemon=True)
+                reader.start()
+                self._bot_reader_threads.append(reader)
             if proc.stderr:
-                threading.Thread(target=self._reader, args=(proc.stderr, "stderr"), daemon=True).start()
+                reader = threading.Thread(target=self._reader, args=(proc.stderr, "stderr"), daemon=True)
+                reader.start()
+                self._bot_reader_threads.append(reader)
             threading.Thread(target=self._watcher, args=(proc,), daemon=True).start()
             self.emit(f"Bot berhasil berjalan (pid {proc.pid}).")
 
     def _watcher(self, proc: subprocess.Popen) -> None:
         code = proc.wait()
+        # Kuras stdout/stderr dulu: baris error terakhir (stack trace)
+        # harus masuk antrean log sebelum status exit dilaporkan.
+        self._join_bot_readers(timeout=5.0)
         with self._bot_lock:
             if self._bot_proc is proc:
                 self._bot_exit_code = code
                 if self._bot_status == "running":
                     self._bot_status = "crashed" if code != 0 else "offline"
                     if code != 0:
-                        self._bot_error = f"Bot berhenti dengan exit code {code}."
+                        tail = self._bot_tail_summary()
+                        self._bot_error = (
+                            f"Bot berhenti dengan exit code {code}: {tail}"
+                            if tail
+                            else f"Bot berhenti dengan exit code {code} tanpa output."
+                        )
                 self._bot_proc = None
-        self.emit(f"Bot process exited with code {code}.")
+        signal_note = f" (signal {-code})" if code < 0 else ""
+        self.emit(f"Bot process exited with code {code}{signal_note}.")
 
     def stop_bot(self) -> None:
         with self._bot_lock:
@@ -2046,9 +2108,18 @@ class KochRunner:
         # crashed beberapa saat kemudian — UI sempat berbohong "berhasil".
         self._shutdown.wait(2)
         if not self.bot_running():
+            # Proses mati cepat: pastikan reader sudah menguras pipe dan
+            # output terakhir terkirim, lalu sertakan penyebab aslinya
+            # pada pesan error (bukan sekadar "lihat Console").
+            self._join_bot_readers(timeout=5.0)
+            try:
+                self._flush_events()
+            except Exception:
+                pass
+            tail = self._bot_tail_summary()
             raise RuntimeError(
-                f"Bot berhenti segera setelah dijalankan (exit code {self._bot_exit_code}). "
-                "Lihat baris Console tepat sebelum kegagalan ini untuk penyebabnya."
+                f"Bot berhenti segera setelah dijalankan (exit code {self._bot_exit_code}"
+                + (f"): {tail}" if tail else ") tanpa output dari bot (cwd dan perintah ada di baris Console sebelumnya).")
             )
         self.emit("Bot berhasil berjalan.")
         return True, None
